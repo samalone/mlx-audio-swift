@@ -3803,6 +3803,168 @@ struct BreezeTTSRealModelTests {
             }
         }
     }
+
+    /// Per-frame cost against frame index on a long line (lark-vm9.11), as
+    /// Lark runs it: cfg 1, each frame fed to a streaming decoder of 4-frame
+    /// chunks. For each configuration it times the real generator, then an
+    /// instrumented copy of its step that evaluates each part on its own:
+    /// the first-codebook head, the repetition penalty and mask, sampling,
+    /// the depth decoder, the backbone step, and the streaming decode. The
+    /// instrumented copy must produce the generator's codes.
+    ///
+    /// Slow; runs only with `BREEZE_PERFRAME_BENCHMARK` set. Use a release
+    /// build. `BREEZE_PERFRAME_TEXT` replaces the text,
+    /// `BREEZE_PERFRAME_REPEAT` repeats it (joined by spaces), and
+    /// `BREEZE_PERFRAME_CSV_DIR` receives one CSV of per-frame times per run.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["BREEZE_PERFRAME_BENCHMARK"] != nil
+                   && BreezeTTSRealModelTests.referenceAudioPath != nil))
+    func benchmarkPerFrameCost() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        let model = try await breezeRealModel.value
+        let prepared = try model.preparePrompt(refAudio: try loadReference(model), refText: Self.referenceText)
+        let baseText = environment["BREEZE_PERFRAME_TEXT"]
+            ?? "You don't need to try. You only need to listen to my voice, and let everything else drift away, like a boat slipping its mooring on a still evening tide, out past the harbour lights and into the quiet dark water where nothing is asked of you at all."
+        let repeats = max(1, Int(environment["BREEZE_PERFRAME_REPEAT"] ?? "") ?? 1)
+        let text = Array(repeating: baseText, count: repeats).joined(separator: " ")
+        let maxFrames = Int(environment["BREEZE_PERFRAME_MAX_FRAMES"] ?? "") ?? 750
+        let csvDirectory = environment["BREEZE_PERFRAME_CSV_DIR"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+        if let csvDirectory {
+            try FileManager.default.createDirectory(at: csvDirectory, withIntermediateDirectories: true)
+        }
+        func loadAverage() -> String {
+            var load = [Double](repeating: 0, count: 3)
+            getloadavg(&load, 3)
+            return load.map { String(format: "%.2f", $0) }.joined(separator: " ")
+        }
+        func now() -> Double { Date().timeIntervalSinceReferenceDate * 1000 }
+        func megabytes(_ bytes: Int) -> String { String(format: "%.0f MB", Double(bytes) / 1_048_576) }
+        /// Mean of `values` over `range`, clamped to the values present.
+        func mean(_ values: [Double], _ range: Range<Int>) -> Double? {
+            let clamped = range.clamped(to: 0..<values.count)
+            guard !clamped.isEmpty else { return nil }
+            return values[clamped].reduce(0, +) / Double(clamped.count)
+        }
+        func summary(_ name: String, _ values: [Double]) -> String {
+            let points: [(String, Range<Int>)] = [
+                ("0-50", 0..<50), ("195-205", 195..<205), ("395-405", 395..<405), ("595-605", 595..<605),
+                ("last 50", max(0, values.count - 50)..<values.count),
+            ]
+            let parts = points.map { label, range in
+                "\(label) \(mean(values, range).map { String(format: "%.1f", $0) } ?? "-")"
+            }
+            return "\(name): " + parts.joined(separator: ", ") + " ms"
+        }
+        func writeCSV(_ name: String, header: [String], rows: [[Double]]) throws {
+            guard let csvDirectory else { return }
+            let lines = [header.joined(separator: ",")] + rows.map { $0.map { String(format: "%.3f", $0) }.joined(separator: ",") }
+            try lines.joined(separator: "\n").write(to: csvDirectory.appendingPathComponent("\(name).csv"), atomically: true, encoding: .utf8)
+        }
+
+        print("Breeze per-frame: text \(text.count) characters (\(repeats) x), maxFrames \(maxFrames), prepared prompt \(prepared.tokenCount) positions, MLX cache limit \(megabytes(Memory.cacheLimit)), memory limit \(megabytes(Memory.memoryLimit))")
+
+        // Warm up the kernels on a short line.
+        _ = runToEnd(try model.makeGenerator(
+            text: Self.shortLines[1], instruction: Self.instruction, prepared: prepared,
+            parameters: parameters(model, seed: 1, maxFrames: 20), cfgScale: 1
+        ))
+
+        let configurations: [(name: String, instruction: String?, penalty: Float)] = [
+            ("directed-pen1.1", Self.instruction, 1.1),
+            ("plain-pen1.0", nil, 1.0),
+        ]
+        for configuration in configurations {
+            var settings = parameters(model, seed: 42, maxFrames: maxFrames)
+            settings.repetitionPenalty = configuration.penalty
+
+            // The real generator and streaming decoder, as Lark drives them.
+            let loadBefore = loadAverage()
+            let started = now()
+            let generator = try model.makeGenerator(
+                text: text, instruction: configuration.instruction, prepared: prepared,
+                parameters: settings, cfgScale: 1
+            )
+            let decoder = try model.makeStreamingDecoder(chunkFrames: 4)
+            let prefill = now() - started
+            var frameTimes = [Double]()
+            var samples = [Float]()
+            var memory = [(frame: Int, active: Int, cache: Int)]()
+            while true {
+                let frameStart = now()
+                guard let frame = generator.step() else { break }
+                let decoded = try decoder.append(frames: [frame])
+                if decoded.size > 0 { samples += decoded.asArray(Float.self) }
+                frameTimes.append(now() - frameStart)
+                if [1, 100, 200, 300, 400, 500, 600, 700].contains(frameTimes.count) {
+                    memory.append((frameTimes.count, Memory.activeMemory, Memory.cacheMemory))
+                }
+            }
+            samples += try decoder.finish().asArray(Float.self)
+            let total = now() - started
+            let codes = generator.frames
+            let audioSeconds = Double(codes.count) * 1920 / Double(model.sampleRate)
+            print("Breeze per-frame [\(configuration.name)] real: \(codes.count) frames (\(generator.finishReason.map { "\($0)" } ?? "-")), \(String(format: "%.2f", audioSeconds)) s audio, prefill \(String(format: "%.0f", prefill)) ms, total \(String(format: "%.0f", total)) ms, RTF \(String(format: "%.3f", total / 1000 / audioSeconds)), load before \(loadBefore), after \(loadAverage())")
+            print("Breeze per-frame [\(configuration.name)] " + summary("real step+decode", frameTimes))
+            print("Breeze per-frame [\(configuration.name)] memory: " + memory.map { "frame \($0.frame): active \(megabytes($0.active)), cache \(megabytes($0.cache))" }.joined(separator: "; "))
+            try writeCSV("\(configuration.name)-real", header: ["frame", "ms"],
+                         rows: frameTimes.enumerated().map { [Double($0.offset), $0.element] })
+
+            // The same step, part by part, each evaluated before the next.
+            let instrumentedLoad = loadAverage()
+            let sampler = TopPSampler(
+                temperature: settings.temperature, topP: settings.topP,
+                topK: min(settings.topK, model.config.codecVocabSize), minP: settings.minP, seed: settings.seed
+            )
+            let cache = prepared.makeCache()
+            var hidden = model.backboneModel(
+                inputEmbeddings: try model.targetEmbeddings(text: text, instruction: configuration.instruction),
+                cache: cache
+            )[0..., -1, 0...]
+            eval(hidden)
+            let partDecoder = try model.makeStreamingDecoder(chunkFrames: 4)
+            var frames = [[Int32]]()
+            var rows = [[Double]]()
+            while frames.count < maxFrames {
+                let t0 = now()
+                var logits = model.lmHead(hidden)
+                eval(logits)
+                let t1 = now()
+                logits = model.applyRepetitionPenalty(
+                    logits, generatedTokens: frames.map { Int($0[0]) }, penalty: configuration.penalty
+                )
+                logits = model.maskReservedTokens(logits, allowsEOS: true)
+                eval(logits)
+                let t2 = now()
+                let first = model.sample(logits, sampler: sampler)
+                let t3 = now()
+                if first == model.config.audioVocabSize { break }
+                let frame = model.depthTokens(
+                    first: first, conditionalHidden: hidden, unconditionalHidden: nil, cfgScale: 1, sampler: sampler
+                )
+                let t4 = now()
+                frames.append(frame)
+                var t5 = t4
+                if frames.count < maxFrames {
+                    hidden = model.backboneModel(
+                        inputIDs: MLXArray(frame).reshaped([1, 1, model.config.numCodebooks]), cache: cache
+                    )[0..., -1, 0...]
+                    eval(hidden)
+                    t5 = now()
+                }
+                let decoded = try partDecoder.append(frames: [frame])
+                if decoded.size > 0 { _ = decoded.asArray(Float.self) }
+                let t6 = now()
+                rows.append([Double(frames.count - 1), t1 - t0, t2 - t1, t3 - t2, t4 - t3, t5 - t4, t6 - t5, t6 - t0])
+            }
+            _ = try partDecoder.finish()
+            #expect(frames == codes, "the instrumented step must reproduce the generator's codes")
+            print("Breeze per-frame [\(configuration.name)] instrumented: \(frames.count) frames, identical to real: \(frames == codes), load before \(instrumentedLoad), after \(loadAverage())")
+            let names = ["lm head", "penalty+mask", "sample", "depth (15 heads)", "backbone step", "stream decode", "total"]
+            for (index, name) in names.enumerated() {
+                print("Breeze per-frame [\(configuration.name)] " + summary(name, rows.map { $0[index + 1] }))
+            }
+            try writeCSV("\(configuration.name)-parts", header: ["frame"] + names, rows: rows)
+        }
+    }
 }
 
 @Suite("Orpheus decode")
