@@ -2254,6 +2254,95 @@ struct KittenTTSTests {
     }
 }
 
+/// A randomly initialized Breeze model small enough for unit tests. It has no
+/// text or audio tokenizer, so it can only be driven from prompt embeddings.
+private func makeTinyBreezeModel() throws -> BreezeTTSModel {
+    let json = """
+    {
+      "model_type": "breeze",
+      "audio_num_codebooks": 4,
+      "audio_vocab_size": 19,
+      "audio_embed_size": 8,
+      "text_vocab_size": 32,
+      "codec_config": {"sampling_rate": 24000, "codebook_size": 16},
+      "backbone_config": {
+        "hidden_size": 8, "intermediate_size": 16, "num_hidden_layers": 2,
+        "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 4,
+        "vocab_size": 32, "max_position_embeddings": 128
+      },
+      "depth_decoder_config": {
+        "vocab_size": 19, "num_codebooks": 4, "audio_embed_size": 8,
+        "backbone_hidden_size": 8, "hidden_size": 8, "num_hidden_layers": 1,
+        "intermediate_size": 16, "num_attention_heads": 2, "num_key_value_heads": 1,
+        "head_dim": 4
+      },
+      "text_encoder_config": {
+        "vocab_size": 32, "hidden_size": 8, "intermediate_size": 16,
+        "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1,
+        "head_dim": 4, "eoi_token_index": 31, "sliding_window": 4,
+        "layer_types": ["full_attention"]
+      }
+    }
+    """
+    let config = try JSONDecoder().decode(BreezeTTSConfig.self, from: Data(json.utf8))
+    return BreezeTTSModel(config: config)
+}
+
+/// A tiny model whose first-codebook head makes end-of-speech vanishingly
+/// unlikely, so generations run to their frame limit, while leaving several
+/// tokens plausible so that sampling still depends on the random state.
+private func makeTinyBreezeModelWithoutEarlyEOS() throws -> BreezeTTSModel {
+    let model = try makeTinyBreezeModel()
+    // Rows 2j and 2j+1 score +8h[j] and -8h[j]. The backbone output is
+    // RMS-normalized over 8 values, so some |h[j]| >= 1 and the best codec
+    // token outscores end-of-speech, whose row is zero, by at least 8.
+    var rows = [Float](repeating: 0, count: 20 * 8)
+    for j in 0..<8 {
+        rows[(2 * j) * 8 + j] = 8
+        rows[(2 * j + 1) * 8 + j] = -8
+    }
+    try model.update(parameters: ModuleParameters.unflattened([
+        ("lm_head.weight", MLXArray(rows).reshaped([20, 8])),
+        ("depth_decoder.codebooks_head.weight", MLXRandom.normal([3, 8, 19], key: MLXRandom.key(3))),
+    ]))
+    return model
+}
+
+/// Prompt embeddings for the tiny model, standing in for the tokenizers:
+/// one fixed prompt with the instruction and another without it.
+private func tinyPrompt(_ instruction: String?, key: UInt64) -> MLXArray {
+    instruction == nil
+        ? MLXRandom.normal([1, 4, 8], key: MLXRandom.key(key + 100))
+        : MLXRandom.normal([1, 5, 8], key: MLXRandom.key(key))
+}
+
+/// Makes a generator through `makeGenerator`, as the public API does, with
+/// ``tinyPrompt`` in place of the tokenizers. `cfgScale: nil` uses the
+/// model's ``BreezeTTSModel/cfgScale``.
+private func makeTinyGenerator(
+    _ model: BreezeTTSModel,
+    promptKey: UInt64,
+    instruction: String?,
+    cfgScale: Float? = nil,
+    seed: UInt64,
+    maxFrames: Int,
+    temperature: Float = 0.9,
+    topK: Int = 50
+) throws -> BreezeGenerator {
+    try model.makeGenerator(
+        instruction: instruction,
+        parameters: GenerateParameters(
+            maxTokens: maxFrames, temperature: temperature, topP: 1, topK: topK, seed: seed
+        ),
+        cfgScale: cfgScale
+    ) { tinyPrompt($0, key: promptKey) }
+}
+
+private func runToEnd(_ generator: BreezeGenerator) -> [[Int32]] {
+    while generator.step() != nil {}
+    return generator.frames
+}
+
 @Suite("BreezeTTS")
 struct BreezeTTSTests {
     @Test func configKeepsWrapperAudioValuesSeparateFromBackboneValues() throws {
@@ -2472,6 +2561,169 @@ struct BreezeTTSTests {
         )
     }
 
+    @Test func guidanceNeedsAnInstructionAndANonUnitScale() {
+        #expect(BreezeTTSModel.usesGuidance(instruction: "Warm and calm", cfgScale: 4))
+        #expect(BreezeTTSModel.usesGuidance(instruction: "Warm and calm", cfgScale: 2.5))
+        #expect(!BreezeTTSModel.usesGuidance(instruction: "Warm and calm", cfgScale: 1))
+        #expect(!BreezeTTSModel.usesGuidance(instruction: nil, cfgScale: 4))
+        #expect(!BreezeTTSModel.usesGuidance(instruction: "", cfgScale: 4))
+    }
+
+    @Test func cfgScaleDefaultsToFourAndRejectsNonFiniteValues() throws {
+        let model = try makeTinyBreezeModel()
+        #expect(model.cfgScale == 4)
+        func expectRejected(_ cfgScale: Float?) {
+            do {
+                _ = try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", cfgScale: cfgScale, seed: 1, maxFrames: 1)
+                Issue.record("A non-finite cfgScale should be rejected")
+            } catch AudioGenerationError.invalidInput(let message) {
+                #expect(message.contains("cfgScale"))
+            } catch {
+                Issue.record("Unexpected error \(error)")
+            }
+        }
+        expectRejected(.nan)
+        expectRejected(.infinity)
+        model.cfgScale = .nan
+        expectRejected(nil)
+    }
+
+    @Test func generatorStepsOneFrameAtATimeUpToItsLimit() throws {
+        let model = try makeTinyBreezeModelWithoutEarlyEOS()
+        let generator = try makeTinyGenerator(model, promptKey: 1, instruction: nil, seed: 7, maxFrames: 3)
+        for count in 1...3 {
+            #expect(!generator.isFinished)
+            #expect(generator.finishReason == nil)
+            #expect(!generator.hasReleasedState)
+            let frame = try #require(generator.step())
+            #expect(frame.count == 4)
+            #expect(generator.frames.count == count)
+            #expect(generator.frames.last == frame)
+            // Codec tokens only: no reserved IDs and no end-of-speech.
+            #expect(frame.allSatisfy { $0 >= 0 && $0 < 16 })
+        }
+        #expect(generator.isFinished)
+        #expect(generator.finishReason == .maxFrames)
+        #expect(generator.hasReleasedState)
+        #expect(generator.step() == nil)
+        #expect(generator.frames.count == 3)
+        #expect(generator.finishReason == .maxFrames)
+    }
+
+    @Test func generatorReportsEndOfSpeechAndReleasesItsState() throws {
+        let model = try makeTinyBreezeModel()
+        // A zero final norm makes every first-codebook logit zero, so with
+        // top-k off each step samples end-of-speech with probability 1/17
+        // (16 codec tokens plus end-of-speech). (Top-k would be capped at the
+        // 16 codec tokens and, on this tie, could drop end-of-speech.) With a
+        // fixed seed the outcome is fixed; this one ends before the limit.
+        try model.update(parameters: ModuleParameters.unflattened([
+            ("backbone_model.norm.weight", MLXArray.zeros([8]))
+        ]))
+        let generator = try makeTinyGenerator(
+            model, promptKey: 1, instruction: nil, seed: 1, maxFrames: 500, topK: 0
+        )
+        let frames = runToEnd(generator)
+        #expect(frames.count < 500)
+        #expect(generator.finishReason == .endOfSpeech)
+        #expect(generator.hasReleasedState)
+        #expect(generator.step() == nil)
+        #expect(generator.frames == frames)
+        #expect(generator.finishReason == .endOfSpeech)
+    }
+
+    @Test func guidanceScaleChangesFramesAndScaleOneSkipsTheUnconditionalPrompt() throws {
+        let model = try makeTinyBreezeModelWithoutEarlyEOS()
+        #expect(model.cfgScale == 4)
+        func requestedPrompts(cfgScale: Float?, instruction: String?) throws -> [String?] {
+            var requested = [String?]()
+            _ = try model.makeGenerator(
+                instruction: instruction,
+                parameters: GenerateParameters(maxTokens: 1, temperature: 0.9, seed: 1),
+                cfgScale: cfgScale
+            ) {
+                requested.append($0)
+                return tinyPrompt($0, key: 1)
+            }
+            return requested
+        }
+        #expect(try requestedPrompts(cfgScale: nil, instruction: "Warm") == ["Warm", nil])
+        #expect(try requestedPrompts(cfgScale: 2, instruction: "Warm") == ["Warm", nil])
+        #expect(try requestedPrompts(cfgScale: 1, instruction: "Warm") == ["Warm"])
+        #expect(try requestedPrompts(cfgScale: 4, instruction: nil) == [nil])
+
+        // The model's default stays 4; only the argument differs.
+        let guided = runToEnd(try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", cfgScale: 4, seed: 3, maxFrames: 10))
+        let unguided = runToEnd(try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", cfgScale: 1, seed: 3, maxFrames: 10))
+        #expect(guided.count == 10)
+        #expect(unguided.count == 10)
+        #expect(guided != unguided)
+    }
+
+    @Test func generatorsKeepTheScaleTheyWereMadeWith() throws {
+        let model = try makeTinyBreezeModelWithoutEarlyEOS()
+        // Each generator takes the model's scale when it is made and is
+        // stepped while the model's scale is still that value.
+        model.cfgScale = 4
+        let soloFour = runToEnd(try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", seed: 1, maxFrames: 10))
+        model.cfgScale = 2
+        let soloTwo = runToEnd(try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", seed: 1, maxFrames: 10))
+        #expect(soloFour != soloTwo)
+
+        // Now the model's scale changes after both are made, before stepping.
+        model.cfgScale = 4
+        let four = try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", seed: 1, maxFrames: 10)
+        model.cfgScale = 2
+        let two = try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", seed: 1, maxFrames: 10)
+        model.cfgScale = 7
+        while !four.isFinished || !two.isFinished {
+            four.step()
+            two.step()
+        }
+        #expect(four.frames == soloFour)
+        #expect(two.frames == soloTwo)
+    }
+
+    @Test func framesDependOnEarlierFrames() throws {
+        // With greedy sampling, a step depends only on the backbone state. If
+        // a generator did not feed each frame back into the backbone, that
+        // state would never change and every frame would repeat the first.
+        let model = try makeTinyBreezeModelWithoutEarlyEOS()
+        let frames = runToEnd(try makeTinyGenerator(
+            model, promptKey: 1, instruction: nil, seed: 1, maxFrames: 12, temperature: 0
+        ))
+        #expect(frames.count == 12)
+        #expect(Set(frames).count > 1)
+    }
+
+    @Test func seededGeneratorsSteppedAlternatelyMatchSoloRuns() throws {
+        let model = try makeTinyBreezeModelWithoutEarlyEOS()
+        let soloGuided = runToEnd(try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", seed: 1, maxFrames: 12))
+        let soloPlain = runToEnd(try makeTinyGenerator(model, promptKey: 2, instruction: nil, seed: 2, maxFrames: 9))
+        #expect(soloGuided.count == 12)
+        #expect(soloPlain.count == 9)
+
+        let guided = try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", seed: 1, maxFrames: 12)
+        let plain = try makeTinyGenerator(model, promptKey: 2, instruction: nil, seed: 2, maxFrames: 9)
+        while !guided.isFinished || !plain.isFinished {
+            guided.step()
+            plain.step()
+        }
+        #expect(guided.frames == soloGuided)
+        #expect(plain.frames == soloPlain)
+    }
+
+    @Test func generatorSamplingDependsOnItsSeed() throws {
+        // Guards the interleaving test against a model that samples
+        // deterministically, which would pass it trivially.
+        let model = try makeTinyBreezeModelWithoutEarlyEOS()
+        let first = runToEnd(try makeTinyGenerator(model, promptKey: 1, instruction: nil, seed: 1, maxFrames: 8))
+        let again = runToEnd(try makeTinyGenerator(model, promptKey: 1, instruction: nil, seed: 1, maxFrames: 8))
+        let other = runToEnd(try makeTinyGenerator(model, promptKey: 1, instruction: nil, seed: 2, maxFrames: 8))
+        #expect(first == again)
+        #expect(first != other)
+    }
+
     @Test func sanitizeSeparatesMainModelFromCodecWeights() {
         let depth = MLXArray.ones([2, 2])
         let stale = MLXArray.zeros([2, 2])
@@ -2490,6 +2742,134 @@ struct BreezeTTSTests {
     }
 }
 
+
+/// The Breeze checkpoint for the real-model tests, from `BREEZE_MODEL_DIR`.
+/// Through xcodebuild, set `TEST_RUNNER_BREEZE_MODEL_DIR`.
+private let breezeModelDirectory = ProcessInfo.processInfo.environment["BREEZE_MODEL_DIR"]
+
+/// Loaded once and shared by the real-model tests.
+private let breezeRealModel = Task<BreezeTTSModel, Error> {
+    try await BreezeTTSModel.fromModelDirectory(URL(fileURLWithPath: breezeModelDirectory ?? ""))
+}
+
+@Suite("BreezeTTS real model", .serialized, .enabled(if: breezeModelDirectory != nil))
+struct BreezeTTSRealModelTests {
+    static let referenceText = "Tell me, do you always surrender this easily, or is it just because you want to?"
+    static let text = "The harbor was quiet this morning. A light wind came off the water, and the boats rocked gently at their moorings."
+    static let instruction = "A warm, slow, low voice"
+
+    /// The voice-cloning clip the recorded codes were made with, from
+    /// `BREEZE_REFERENCE_AUDIO`; it speaks ``referenceText``.
+    static let referenceAudioPath = ProcessInfo.processInfo.environment["BREEZE_REFERENCE_AUDIO"]
+
+    func parameters(_ model: BreezeTTSModel, seed: UInt64, maxFrames: Int) -> GenerateParameters {
+        var parameters = model.defaultGenerationParameters
+        parameters.seed = seed
+        parameters.maxTokens = maxFrames
+        return parameters
+    }
+
+    /// The first eight frames that the monolithic generation loop (fork
+    /// commit 467eed9, before the generator existed) produced with seed 42,
+    /// the default parameters, ``text``, and the reference clip whose
+    /// transcript is ``referenceText``, from mlx-community/Breeze-TTS-2-mlx-8bit
+    /// on an M1 Max. Another checkpoint, clip or GPU may legitimately differ.
+    static let recordedClone: [[Int32]] = [
+        [730, 1003, 268, 680, 849, 25, 783, 1653, 1673, 2027, 49, 1680, 959, 746, 1541, 2019],
+        [1175, 1383, 931, 865, 1535, 1399, 277, 1132, 615, 1665, 1112, 132, 6, 696, 884, 1336],
+        [1874, 437, 607, 972, 606, 13, 1772, 1352, 321, 1315, 2026, 45, 1179, 1937, 543, 1918],
+        [318, 153, 986, 1388, 1515, 522, 179, 245, 711, 347, 1365, 1947, 867, 6, 734, 1123],
+        [318, 580, 1872, 384, 870, 1109, 1864, 208, 1532, 1080, 116, 1024, 178, 1241, 954, 741],
+        [65, 1041, 1332, 20, 598, 73, 983, 682, 1147, 803, 1950, 716, 755, 565, 1623, 1261],
+        [372, 1812, 224, 714, 988, 1473, 131, 1104, 506, 342, 344, 874, 1610, 1036, 1690, 765],
+        [2046, 653, 177, 696, 1628, 73, 1142, 1230, 1673, 1706, 1562, 729, 297, 1661, 921, 1699],
+    ]
+    /// As ``recordedClone``, with ``instruction`` directing the cloned voice
+    /// (classifier-free guidance at scale 4).
+    static let recordedDirectedClone: [[Int32]] = [
+        [1221, 861, 62, 1499, 790, 2, 535, 1718, 1673, 1331, 460, 1672, 845, 550, 754, 1966],
+        [1175, 645, 931, 678, 1559, 843, 140, 956, 706, 1850, 1221, 68, 24, 691, 791, 1277],
+        [1059, 574, 1213, 682, 280, 176, 1772, 1310, 68, 1653, 1964, 42, 1007, 1738, 643, 2041],
+        [1874, 186, 1461, 1856, 1385, 864, 526, 1260, 30, 332, 1471, 1819, 792, 75, 851, 886],
+        [318, 345, 1521, 1388, 1307, 1311, 1677, 795, 1525, 1043, 29, 1352, 262, 1645, 632, 1258],
+        [318, 1360, 1653, 97, 951, 458, 1062, 1298, 849, 1480, 1730, 662, 707, 833, 1482, 1269],
+        [1091, 1814, 269, 663, 500, 1939, 512, 1135, 359, 1487, 313, 1277, 1089, 1521, 1641, 941],
+        [340, 305, 346, 307, 1486, 82, 1770, 1281, 1705, 1327, 1340, 953, 206, 1652, 888, 1485],
+    ]
+
+    @Test(.enabled(if: BreezeTTSRealModelTests.referenceAudioPath != nil))
+    func generatorReproducesCodesRecordedBeforeTheRefactor() async throws {
+        let model = try await breezeRealModel.value
+        let reference = try loadAudioArray(
+            from: URL(fileURLWithPath: try #require(Self.referenceAudioPath)),
+            sampleRate: model.sampleRate
+        ).1
+        let clone = try model.makeGenerator(
+            text: Self.text,
+            refAudio: reference,
+            refText: Self.referenceText,
+            parameters: parameters(model, seed: 42, maxFrames: 8)
+        )
+        #expect(runToEnd(clone) == Self.recordedClone)
+
+        let directed = try model.makeGenerator(
+            text: Self.text,
+            instruction: Self.instruction,
+            refAudio: reference,
+            refText: Self.referenceText,
+            parameters: parameters(model, seed: 42, maxFrames: 8)
+        )
+        #expect(runToEnd(directed) == Self.recordedDirectedClone)
+    }
+
+    @Test func generatorsSteppedAlternatelyMatchSoloRuns() async throws {
+        let model = try await breezeRealModel.value
+        func makePlain() throws -> BreezeGenerator {
+            try model.makeGenerator(
+                text: Self.text,
+                parameters: parameters(model, seed: 1, maxFrames: 12)
+            )
+        }
+        func makeDirected() throws -> BreezeGenerator {
+            try model.makeGenerator(
+                text: "Good evening. The wind is picking up from the southwest.",
+                instruction: Self.instruction,
+                parameters: parameters(model, seed: 2, maxFrames: 10)
+            )
+        }
+        let soloPlain = runToEnd(try makePlain())
+        let soloDirected = runToEnd(try makeDirected())
+        #expect(soloPlain.count == 12)
+        #expect(soloDirected.count == 10)
+
+        let plain = try makePlain()
+        let directed = try makeDirected()
+        while !plain.isFinished || !directed.isFinished {
+            plain.step()
+            directed.step()
+        }
+        #expect(plain.frames == soloPlain)
+        #expect(directed.frames == soloDirected)
+    }
+
+    @Test func generateDecodesTheGeneratorsFrames() async throws {
+        let model = try await breezeRealModel.value
+        let settings = parameters(model, seed: 5, maxFrames: 6)
+        let audio = try await model.generate(
+            text: Self.text,
+            voice: nil,
+            refAudio: nil,
+            refText: nil,
+            language: nil,
+            generationParameters: settings
+        )
+        let generator = try model.makeGenerator(text: Self.text, parameters: settings)
+        let decoded = try model.decode(frames: runToEnd(generator))
+        #expect(generator.frames.count == 6)
+        #expect(audio.shape == decoded.shape)
+        #expect(audio.asArray(Float.self) == decoded.asArray(Float.self))
+    }
+}
 
 @Suite("Orpheus decode")
 struct OrpheusDecodeTests {
