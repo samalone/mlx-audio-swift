@@ -152,124 +152,113 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         parameters: GenerateParameters,
         onToken: ((Int) -> Void)? = nil
     ) throws -> GenerationResult {
-        let cfgScale = self.cfgScale
+        let started = Date()
+        let generator = try makeGenerator(
+            text: text,
+            instruction: instruction,
+            refAudio: refAudio,
+            refText: refText,
+            parameters: parameters
+        )
+        let prefillTime = Date().timeIntervalSince(started)
+
+        while true {
+            if Task.isCancelled { throw CancellationError() }
+            guard let frame = generator.step() else { break }
+            onToken?(Int(frame[0]))
+        }
+
+        let audio = try decode(frames: generator.frames)
+        eval(audio)
+
+        let frameCount = generator.frames.count
+        let totalTime = Date().timeIntervalSince(started)
+        let generationTime = max(totalTime - prefillTime, 0)
+        return GenerationResult(
+            audio: audio,
+            info: AudioGenerationInfo(
+                promptTokenCount: generator.promptTokenCount,
+                generationTokenCount: frameCount,
+                prefillTime: prefillTime,
+                generateTime: generationTime,
+                tokensPerSecond: Double(frameCount) / max(generationTime, 0.001),
+                peakMemoryUsage: Double(Memory.peakMemory) / 1_000_000_000
+            )
+        )
+    }
+
+    /// Starts a step-wise generation and prefills its prompt.
+    ///
+    /// Call ``BreezeGenerator/step()`` on the result to produce one codec frame
+    /// at a time, and ``decode(frames:)`` to turn frames into audio. The
+    /// arguments mean what they mean for `generate`, where `instruction` is
+    /// `generate`'s `voice`.
+    ///
+    /// - Parameters:
+    ///   - parameters: Sampling settings; `nil` uses ``defaultGenerationParameters``.
+    ///   - cfgScale: Guidance scale for this generation; `nil` uses ``cfgScale``.
+    public func makeGenerator(
+        text: String,
+        instruction: String? = nil,
+        refAudio: MLXArray? = nil,
+        refText: String? = nil,
+        parameters: GenerateParameters? = nil,
+        cfgScale: Float? = nil
+    ) throws -> BreezeGenerator {
+        let parameters = parameters ?? defaultGenerationParameters
+        let cfgScale = cfgScale ?? self.cfgScale
         guard cfgScale.isFinite else {
             throw AudioGenerationError.invalidInput("cfgScale must be finite")
         }
         guard tokenizer != nil else {
             throw AudioGenerationError.modelNotInitialized("Breeze text tokenizer is not loaded")
         }
-        guard let audioTokenizer else {
+        guard audioTokenizer != nil else {
             throw AudioGenerationError.modelNotInitialized("Breeze audio tokenizer is not loaded")
         }
         if refAudio != nil && (refText?.isEmpty != false) {
             throw AudioGenerationError.invalidInput("Breeze voice cloning needs a reference transcript")
         }
-        let maxTokens = parameters.maxTokens ?? 750
-        guard maxTokens > 0 else {
+        guard (parameters.maxTokens ?? 750) > 0 else {
             throw AudioGenerationError.invalidInput("maxTokens must be positive")
         }
 
-        let started = Date()
         let conditionalPrompt = try promptEmbeddings(
             text: text,
             instruction: instruction,
             refAudio: refAudio,
             refText: refText
         )
-        let usesGuidance = Self.usesGuidance(instruction: instruction, cfgScale: cfgScale)
-        let unconditionalPrompt = usesGuidance
+        let unconditionalPrompt = Self.usesGuidance(instruction: instruction, cfgScale: cfgScale)
             ? try promptEmbeddings(text: text, instruction: nil, refAudio: refAudio, refText: refText)
             : nil
-
-        let conditionalCache = backboneModel.makeCache()
-        var conditionalHidden = backboneModel(
-            inputEmbeddings: conditionalPrompt,
-            cache: conditionalCache
-        )[0..., -1, 0...]
-        let unconditionalCache = unconditionalPrompt.map { _ in backboneModel.makeCache() }
-        var unconditionalHidden = zipOptional(unconditionalPrompt, unconditionalCache).map {
-            backboneModel(inputEmbeddings: $0.0, cache: $0.1)[0..., -1, 0...]
-        }
-        eval(conditionalHidden)
-        if let unconditionalHidden { eval(unconditionalHidden) }
-        let prefillTime = Date().timeIntervalSince(started)
-
-        let sampler = parameters.temperature > 0
-            ? TopPSampler(
-                temperature: parameters.temperature,
-                topP: parameters.topP,
-                topK: min(parameters.topK, config.codecVocabSize),
-                minP: parameters.minP,
-                seed: parameters.seed
-            )
-            : nil
-        var frames = [[Int32]]()
-
-        for _ in 0..<maxTokens {
-            if Task.isCancelled { throw CancellationError() }
-            var logits = lmHead(conditionalHidden)
-            if let unconditionalHidden {
-                let unconditioned = lmHead(unconditionalHidden)
-                logits = unconditioned + cfgScale * (logits - unconditioned)
-            }
-            logits = applyRepetitionPenalty(
-                logits,
-                generatedTokens: frames.map { Int($0[0]) },
-                penalty: parameters.repetitionPenalty ?? 1
-            )
-            logits = maskReservedTokens(logits, allowsEOS: true)
-            let first = sample(logits, sampler: sampler)
-            if first == config.audioVocabSize { break }
-            onToken?(first)
-
-            let frame = depthTokens(
-                first: first,
-                conditionalHidden: conditionalHidden,
-                unconditionalHidden: unconditionalHidden,
-                cfgScale: cfgScale,
-                sampler: sampler
-            )
-            frames.append(frame)
-
-            let codebooks = MLXArray(frame).reshaped([1, 1, config.numCodebooks])
-            conditionalHidden = backboneModel(inputIDs: codebooks, cache: conditionalCache)[0..., -1, 0...]
-            if let cache = unconditionalCache {
-                unconditionalHidden = backboneModel(inputIDs: codebooks, cache: cache)[0..., -1, 0...]
-            }
-            eval(conditionalHidden)
-            if let unconditionalHidden { eval(unconditionalHidden) }
-        }
-
-        let audio: MLXArray
-        if frames.isEmpty {
-            audio = MLXArray.zeros([0])
-        } else {
-            let flat = frames.flatMap { $0 }
-            let codes = MLXArray(flat).reshaped([1, frames.count, config.numCodebooks])
-            let decoded = audioTokenizer.decode(codes)
-            var waveform = decoded.0.squeezed()
-            let validSamples = decoded.1.asArray(Int32.self).first.map(Int.init) ?? waveform.dim(0)
-            if validSamples >= 0 && validSamples < waveform.dim(0) {
-                waveform = waveform[..<validSamples]
-            }
-            audio = waveform
-        }
-        eval(audio)
-
-        let totalTime = Date().timeIntervalSince(started)
-        let generationTime = max(totalTime - prefillTime, 0)
-        return GenerationResult(
-            audio: audio,
-            info: AudioGenerationInfo(
-                promptTokenCount: conditionalPrompt.dim(1),
-                generationTokenCount: frames.count,
-                prefillTime: prefillTime,
-                generateTime: generationTime,
-                tokensPerSecond: Double(frames.count) / max(generationTime, 0.001),
-                peakMemoryUsage: Double(Memory.peakMemory) / 1_000_000_000
-            )
+        return BreezeGenerator(
+            model: self,
+            conditionalPrompt: conditionalPrompt,
+            unconditionalPrompt: unconditionalPrompt,
+            parameters: parameters,
+            cfgScale: cfgScale
         )
+    }
+
+    /// Decodes codec frames, such as ``BreezeGenerator/frames``, to a mono
+    /// waveform at ``sampleRate``. No frames give an empty waveform.
+    public func decode(frames: [[Int32]]) throws -> MLXArray {
+        guard let audioTokenizer else {
+            throw AudioGenerationError.modelNotInitialized("Breeze audio tokenizer is not loaded")
+        }
+        guard !frames.isEmpty else { return MLXArray.zeros([0]) }
+        guard frames.allSatisfy({ $0.count == config.numCodebooks }) else {
+            throw AudioGenerationError.invalidInput("Each Breeze frame needs \(config.numCodebooks) codes")
+        }
+        let codes = MLXArray(frames.flatMap { $0 }).reshaped([1, frames.count, config.numCodebooks])
+        let decoded = audioTokenizer.decode(codes)
+        var waveform = decoded.0.squeezed()
+        let validSamples = decoded.1.asArray(Int32.self).first.map(Int.init) ?? waveform.dim(0)
+        if validSamples >= 0 && validSamples < waveform.dim(0) {
+            waveform = waveform[..<validSamples]
+        }
+        return waveform
     }
 
     private func promptEmbeddings(
@@ -317,7 +306,7 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         return backboneModel.embedTokens(audioTokenizer.encode(input).transposed(0, 2, 1))
     }
 
-    private func maskReservedTokens(_ logits: MLXArray, allowsEOS: Bool) -> MLXArray {
+    func maskReservedTokens(_ logits: MLXArray, allowsEOS: Bool) -> MLXArray {
         var result = logits
         if config.codecVocabSize < config.audioVocabSize {
             let count = config.audioVocabSize - config.codecVocabSize
@@ -337,7 +326,7 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
     ///
     /// Each step feeds only the newest token through the depth decoder, and
     /// sampled tokens stay on the GPU until the frame is done.
-    private func depthTokens(
+    func depthTokens(
         first: Int,
         conditionalHidden: MLXArray,
         unconditionalHidden: MLXArray?,
@@ -379,13 +368,13 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         return [Int32(first)] + concatenated(sampled).asArray(Int32.self)
     }
 
-    private func sample(_ logits: MLXArray, sampler: TopPSampler?) -> Int {
+    func sample(_ logits: MLXArray, sampler: TopPSampler?) -> Int {
         let token = sampler?.sample(logits: logits) ?? argMax(logits, axis: -1)
         eval(token)
         return token.item(Int.self)
     }
 
-    private func applyRepetitionPenalty(
+    func applyRepetitionPenalty(
         _ logits: MLXArray,
         generatedTokens: [Int],
         penalty: Float
@@ -471,9 +460,4 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         eval(tokenizer.parameters())
         return tokenizer
     }
-}
-
-private func zipOptional<A, B>(_ lhs: A?, _ rhs: B?) -> (A, B)? {
-    guard let lhs, let rhs else { return nil }
-    return (lhs, rhs)
 }
