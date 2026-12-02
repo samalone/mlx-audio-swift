@@ -14,7 +14,8 @@ import Foundation
 /// and each produces the codes it would produce alone.
 ///
 /// Stepping does not decode audio. Pass ``frames`` to
-/// ``BreezeTTSModel/decode(frames:)`` for a waveform.
+/// ``BreezeTTSModel/decode(frames:)`` for a waveform, or pass each frame to a
+/// ``BreezeStreamingDecoder`` to decode while stepping.
 ///
 /// A generator is not thread-safe: step it from one task at a time.
 public final class BreezeGenerator {
