@@ -181,7 +181,8 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
                 temperature: parameters.temperature,
                 topP: parameters.topP,
                 topK: min(parameters.topK, config.codecVocabSize),
-                minP: parameters.minP
+                minP: parameters.minP,
+                seed: parameters.seed
             )
             : nil
         var frames = [[Int32]]()
