@@ -256,6 +256,8 @@ let parameters = GenerateParameters(
 let audio = try await model.generate(text: "Your text here", parameters: parameters)
 ```
 
+Not every model reads every parameter. Breeze TTS 2, for example, ignores `repetitionContextSize` and penalizes its whole generated history; see its [README](Sources/MLXAudioTTS/Models/BreezeTTS/README.md#sampling-parameters).
+
 ### Audio Codec Usage
 
 ```swift

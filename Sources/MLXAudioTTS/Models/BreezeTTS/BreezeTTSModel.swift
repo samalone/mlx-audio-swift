@@ -499,6 +499,16 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         return token.item(Int.self)
     }
 
+    /// Applies the sign-aware repetition penalty to every distinct token in
+    /// `generatedTokens`: a positive logit is divided by `penalty`, a negative
+    /// one multiplied by it.
+    ///
+    /// Like the Python reference (`Model._apply_repetition_penalty` in
+    /// `mlx_audio/tts/models/breeze_tts/breeze_tts.py`), the generator passes
+    /// the first-codebook token of every frame generated so far, with no
+    /// window, and applies no penalty in the depth decoder. Breeze therefore
+    /// ignores `GenerateParameters.repetitionContextSize`, as the reference
+    /// ignores `repetition_context_size`.
     func applyRepetitionPenalty(
         _ logits: MLXArray,
         generatedTokens: [Int],
