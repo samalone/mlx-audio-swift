@@ -95,7 +95,7 @@ let generator = try breeze.makeGenerator(
 )
 ```
 
-This is not bit-identical to passing `refAudio` and `refText` to `makeGenerator`, which prefills the prefix and the text in one pass: in bfloat16 the split prefill rounds differently, so the same seed gives a different, equally plausible, rendering. Generations from one prepared prompt are reproducible with a seed. The instruction is not part of the prepared prompt: the text encoder reads the instruction and the target text together, in both directions, so they are encoded together for each generation.
+With the same seed, this produces exactly the codes that passing `refAudio` and `refText` to `makeGenerator` produces, because that prepares the prompt the same way on every call. (The backbone is always prefilled in two passes, the prefix and then the text. In bfloat16 that rounds differently from the Python reference's single pass, so seeded output differs from the reference's.) The instruction is not part of the prepared prompt: the text encoder reads the instruction and the target text together, in both directions, so they are encoded together for each generation.
 
 A prepared prompt is immutable. Each generator copies its keys and values before extending them, so any number of generators can share one, stepped in any interleaving. It holds the backbone's keys and values for the prefix (`byteCount` reports the size) until the last reference to it goes away.
 

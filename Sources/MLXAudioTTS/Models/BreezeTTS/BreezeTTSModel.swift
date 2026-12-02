@@ -301,8 +301,21 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         if refAudio != nil && (refText?.isEmpty != false) {
             throw AudioGenerationError.invalidInput("Breeze voice cloning needs a reference transcript")
         }
+        // Voice cloning always prefills the reference prefix, then the
+        // target, through a prepared prompt: the same code path, and so the
+        // same rounding, as a prompt prepared ahead of time. The output is
+        // then the same whether or not the caller caches the reference.
+        if let refAudio, let refText {
+            return try makeGenerator(
+                text: text,
+                instruction: instruction,
+                prepared: try preparePrompt(refAudio: refAudio, refText: refText),
+                parameters: parameters,
+                cfgScale: cfgScale
+            )
+        }
         return try makeGenerator(instruction: instruction, parameters: parameters, cfgScale: cfgScale) {
-            try self.promptEmbeddings(text: text, instruction: $0, refAudio: refAudio, refText: refText)
+            try self.targetEmbeddings(text: text, instruction: $0)
         }
     }
 
@@ -312,14 +325,15 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
     ///
     /// Pass the result to
     /// ``makeGenerator(text:instruction:prepared:parameters:cfgScale:)``,
-    /// which then prefills only the target text.
+    /// which then prefills only the target text. With the same seed, a
+    /// generator made from a prepared prompt produces exactly the codes that
+    /// one made from `refAudio` and `refText` produces: that method prepares
+    /// the prompt the same way for each call.
     ///
-    /// The output is not bit-identical to passing `refAudio` and `refText` to
-    /// `makeGenerator`, which prefills the prefix and the target text in one
-    /// pass. Mathematically the two are the same, but in bfloat16 the split
-    /// prefill rounds differently, so a seeded generation takes a different,
-    /// equally likely, path. It is identical to any other generation from the
-    /// same prepared prompt with the same seed.
+    /// The backbone is always prefilled in two passes, the prefix and then
+    /// the target. In bfloat16 that rounds differently from one pass over the
+    /// whole prompt, as the Python reference does, so seeded output differs
+    /// from the reference's; the two are equally valid samples.
     ///
     /// The instruction is not part of the prepared prompt. The model encodes
     /// it together with the target text, so it is given to each generation.
@@ -368,8 +382,8 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
     ///
     /// The result is the generator that
     /// ``makeGenerator(text:instruction:refAudio:refText:parameters:cfgScale:)``
-    /// makes from the reference `prepared` was made from, except for
-    /// rounding: see ``preparePrompt(refAudio:refText:)``. The generator copies the prepared
+    /// makes from the reference `prepared` was made from, and with the same
+    /// seed it produces the same codes. The generator copies the prepared
     /// keys and values as it extends them, so `prepared` is unchanged and can
     /// be shared by any number of generators.
     ///
@@ -482,20 +496,6 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
             waveform = waveform[..<validSamples]
         }
         return waveform
-    }
-
-    /// The backbone input: the voice-cloning prefix, if there is a
-    /// reference, then the target segment.
-    private func promptEmbeddings(
-        text: String,
-        instruction: String?,
-        refAudio: MLXArray?,
-        refText: String?
-    ) throws -> MLXArray {
-        let target = try targetEmbeddings(text: text, instruction: instruction)
-        guard let refAudio, let refText else { return target }
-        let prefix = try referencePrefixEmbeddings(codes: try encodeReference(refAudio), refText: refText)
-        return concatenated([prefix, target], axis: 1)
     }
 
     /// The target segment, `[S0]<ins_bos>instruction<ins_eos>text`, which

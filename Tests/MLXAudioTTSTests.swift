@@ -3157,36 +3157,39 @@ struct BreezeTTSRealModelTests {
         return parameters
     }
 
-    /// The first eight frames that the monolithic generation loop (fork
-    /// commit 467eed9, before the generator existed) produced with seed 42,
-    /// the default parameters, ``text``, and the reference clip whose
-    /// transcript is ``referenceText``, from mlx-community/Breeze-TTS-2-mlx-8bit
-    /// on an M1 Max. Another checkpoint, clip or GPU may legitimately differ.
+    /// The first eight frames generated with seed 42, the default
+    /// parameters, ``text``, and the reference clip whose transcript is
+    /// ``referenceText``, from mlx-community/Breeze-TTS-2-mlx-8bit on an M1
+    /// Max, with the reference prefix and the target prefilled separately
+    /// (lark-vm9.5). They were first recorded from a single prefill (fork
+    /// commit 467eed9) and re-recorded because the split prefill rounds
+    /// differently in bfloat16. Another checkpoint, clip or GPU may
+    /// legitimately differ.
     static let recordedClone: [[Int32]] = [
-        [730, 1003, 268, 680, 849, 25, 783, 1653, 1673, 2027, 49, 1680, 959, 746, 1541, 2019],
-        [1175, 1383, 931, 865, 1535, 1399, 277, 1132, 615, 1665, 1112, 132, 6, 696, 884, 1336],
-        [1874, 437, 607, 972, 606, 13, 1772, 1352, 321, 1315, 2026, 45, 1179, 1937, 543, 1918],
-        [318, 153, 986, 1388, 1515, 522, 179, 245, 711, 347, 1365, 1947, 867, 6, 734, 1123],
-        [318, 580, 1872, 384, 870, 1109, 1864, 208, 1532, 1080, 116, 1024, 178, 1241, 954, 741],
-        [65, 1041, 1332, 20, 598, 73, 983, 682, 1147, 803, 1950, 716, 755, 565, 1623, 1261],
-        [372, 1812, 224, 714, 988, 1473, 131, 1104, 506, 342, 344, 874, 1610, 1036, 1690, 765],
-        [2046, 653, 177, 696, 1628, 73, 1142, 1230, 1673, 1706, 1562, 729, 297, 1661, 921, 1699],
+        [730, 1003, 268, 680, 849, 25, 783, 1653, 1673, 2027, 49, 1680, 959, 677, 1669, 2019],
+        [1175, 1383, 897, 593, 1604, 1293, 277, 1158, 85, 1784, 1261, 132, 3, 744, 908, 1342],
+        [1874, 236, 469, 421, 359, 186, 1305, 1227, 33, 1372, 2030, 35, 904, 1820, 558, 1912],
+        [318, 235, 1187, 1388, 1173, 751, 179, 1053, 699, 275, 1864, 1947, 861, 227, 764, 1086],
+        [65, 676, 1487, 611, 1770, 1716, 1544, 970, 1468, 1148, 46, 1230, 314, 1297, 964, 1240],
+        [65, 1174, 1713, 0, 1157, 160, 762, 1087, 1258, 939, 1945, 516, 945, 1491, 1463, 1523],
+        [372, 1597, 149, 859, 1029, 1459, 177, 1126, 653, 1024, 252, 1527, 1569, 1127, 1696, 856],
+        [2046, 835, 215, 130, 1736, 73, 930, 1240, 1817, 1916, 982, 539, 528, 1767, 1323, 1673],
     ]
     /// As ``recordedClone``, with ``instruction`` directing the cloned voice
     /// (classifier-free guidance at scale 4).
     static let recordedDirectedClone: [[Int32]] = [
-        [1221, 861, 62, 1499, 790, 2, 535, 1718, 1673, 1331, 460, 1672, 845, 550, 754, 1966],
-        [1175, 645, 931, 678, 1559, 843, 140, 956, 706, 1850, 1221, 68, 24, 691, 791, 1277],
-        [1059, 574, 1213, 682, 280, 176, 1772, 1310, 68, 1653, 1964, 42, 1007, 1738, 643, 2041],
-        [1874, 186, 1461, 1856, 1385, 864, 526, 1260, 30, 332, 1471, 1819, 792, 75, 851, 886],
-        [318, 345, 1521, 1388, 1307, 1311, 1677, 795, 1525, 1043, 29, 1352, 262, 1645, 632, 1258],
-        [318, 1360, 1653, 97, 951, 458, 1062, 1298, 849, 1480, 1730, 662, 707, 833, 1482, 1269],
-        [1091, 1814, 269, 663, 500, 1939, 512, 1135, 359, 1487, 313, 1277, 1089, 1521, 1641, 941],
-        [340, 305, 346, 307, 1486, 82, 1770, 1281, 1705, 1327, 1340, 953, 206, 1652, 888, 1485],
+        [1221, 798, 42, 1211, 785, 43, 843, 1648, 1445, 1616, 516, 1452, 635, 662, 1628, 1922],
+        [415, 1375, 253, 384, 1952, 677, 313, 795, 490, 1474, 1211, 77, 68, 657, 795, 1431],
+        [1164, 362, 604, 315, 274, 13, 1776, 1392, 63, 1239, 2042, 99, 877, 1903, 612, 1966],
+        [1175, 305, 1926, 1321, 1288, 925, 253, 949, 711, 41, 1435, 2004, 1028, 54, 1342, 962],
+        [318, 1687, 1267, 859, 1499, 1734, 1845, 994, 1136, 1019, 4, 1260, 178, 1406, 783, 1194],
+        [65, 698, 1549, 34, 1345, 164, 1287, 970, 926, 1127, 2030, 643, 1190, 1154, 1554, 855],
+        [65, 1816, 95, 441, 1012, 1844, 467, 1100, 1141, 939, 521, 1490, 910, 994, 1318, 1267],
+        [426, 1009, 215, 809, 1598, 272, 847, 554, 1604, 1784, 1112, 843, 414, 1813, 1166, 1611],
     ]
 
     @Test(.enabled(if: BreezeTTSRealModelTests.referenceAudioPath != nil))
-    func generatorReproducesCodesRecordedBeforeTheRefactor() async throws {
+    func generatorReproducesRecordedCodes() async throws {
         let model = try await breezeRealModel.value
         let reference = try loadAudioArray(
             from: URL(fileURLWithPath: try #require(Self.referenceAudioPath)),
@@ -3413,13 +3416,11 @@ struct BreezeTTSRealModelTests {
         ).1
     }
 
-    /// Compares a prepared reference with the same reference passed
-    /// directly, for whole utterances, with and without an instruction and
-    /// guidance. The codes are not identical: in bfloat16, prefilling the
-    /// prefix and then the target rounds differently from prefilling both at
-    /// once (last hidden state differs by up to about 0.05, against values up
-    /// to 28), and a seeded sample changes within the first frame. The test
-    /// records that as a known issue and prints the divergence.
+    /// A prepared reference gives exactly the codes that the same reference
+    /// passed directly gives, for whole utterances, with and without an
+    /// instruction and guidance. It also prints how far a split prefill's
+    /// hidden state is from a single prefill's, the rounding that makes both
+    /// paths split.
     @Test(.enabled(if: BreezeTTSRealModelTests.referenceAudioPath != nil))
     func preparedPromptReproducesTheUncachedCodes() async throws {
         let model = try await breezeRealModel.value
@@ -3456,11 +3457,52 @@ struct BreezeTTSRealModelTests {
                 ))
                 let firstDifference = zip(uncached, cached).enumerated().first { $0.element.0 != $0.element.1 }?.offset
                 print("Breeze prepared prompt, \"\(text)\", instruction \(instruction != nil), cfg \(cfgScale): \(uncached.count) frames uncached, \(cached.count) cached, identical: \(uncached == cached), first differing frame: \(firstDifference.map(String.init) ?? "none")")
-                withKnownIssue("Prefix-then-target prefill rounds differently from one prefill (lark-vm9.5)", isIntermittent: true) {
-                    #expect(cached == uncached)
-                }
+                #expect(cached == uncached)
             }
         }
+        #expect(runToEnd(try model.makeGenerator(
+            text: Self.text, prepared: prepared, parameters: parameters(model, seed: 42, maxFrames: 8)
+        )) == Self.recordedClone)
+        #expect(runToEnd(try model.makeGenerator(
+            text: Self.text, instruction: Self.instruction, prepared: prepared,
+            parameters: parameters(model, seed: 42, maxFrames: 8)
+        )) == Self.recordedDirectedClone)
+    }
+
+    /// Generators sharing one prepared prompt, stepped alternately, each
+    /// produce their solo codes and leave the prepared keys and values as
+    /// they were.
+    @Test(.enabled(if: BreezeTTSRealModelTests.referenceAudioPath != nil))
+    func generatorsSharingAPreparedPromptMatchSoloRuns() async throws {
+        let model = try await breezeRealModel.value
+        let prepared = try model.preparePrompt(refAudio: try loadReference(model), refText: Self.referenceText)
+        func snapshot() -> [[Float]] {
+            prepared.makeCache().flatMap { $0.state.map { $0.asType(.float32).asArray(Float.self) } }
+        }
+        let before = snapshot()
+        let specs: [(text: String, instruction: String?, cfgScale: Float, seed: UInt64)] = [
+            (Self.shortLines[0], Self.instruction, 1, 1),
+            (Self.shortLines[1], nil, 1, 2),
+            (Self.text, Self.instruction, 4, 3),
+        ]
+        func make(_ index: Int) throws -> BreezeGenerator {
+            let spec = specs[index]
+            return try model.makeGenerator(
+                text: spec.text, instruction: spec.instruction, prepared: prepared,
+                parameters: parameters(model, seed: spec.seed, maxFrames: 40), cfgScale: spec.cfgScale
+            )
+        }
+        let solo = try specs.indices.map { runToEnd(try make($0)) }
+        let generators = try specs.indices.map { try make($0) }
+        while generators.contains(where: { !$0.isFinished }) {
+            for generator in generators { generator.step() }
+        }
+        for index in specs.indices {
+            #expect(solo[index].count > 4)
+            #expect(generators[index].frames == solo[index], "generator \(index)")
+        }
+        #expect(snapshot() == before)
+        #expect(prepared.makeCache().allSatisfy { $0.offset == prepared.tokenCount })
     }
 
     /// Time to first audio for short lines, broken into its parts, with and
