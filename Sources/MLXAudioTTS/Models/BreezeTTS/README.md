@@ -78,6 +78,27 @@ let audio = try breeze.decode(frames: generator.frames)
 
 Each generator has its own KV caches and its own sampler, and a seeded sampler keeps its own random state, so generators stepped alternately produce the same codes as when each runs alone. `generate` and `generateStream` are built on the same generator.
 
+### Reusing a cloned voice
+
+Every prompt for a cloned voice starts with the same prefix: the reference transcript, the reference clip's codec codes, and an end-of-speech frame. The target text, with any instruction, comes after it. To speak many lines in one voice, prepare the reference once. That encodes the clip and prefills the backbone with the prefix, so each generator then prefills only its own text:
+
+```swift
+let voice = try breeze.preparePrompt(
+    refAudio: referenceAudio,
+    refText: "The exact words spoken in the reference clip."
+)
+let generator = try breeze.makeGenerator(
+    text: "This sentence uses the reference voice.",
+    instruction: "A warm, slow voice",   // optional, per generation
+    prepared: voice,
+    parameters: GenerateParameters(maxTokens: 750, temperature: 0.9, topK: 50, seed: 42)
+)
+```
+
+With the same seed, this produces exactly the codes that passing `refAudio` and `refText` to `makeGenerator` produces, because that prepares the prompt the same way on every call. (The backbone is always prefilled in two passes, the prefix and then the text. In bfloat16 that rounds differently from the Python reference's single pass, so seeded output differs from the reference's.) The instruction is not part of the prepared prompt: the text encoder reads the instruction and the target text together, in both directions, so they are encoded together for each generation.
+
+A prepared prompt is immutable, so any number of generators can be made from one and stepped in any interleaving. Like the model, use it only on the thread that runs MLX work; it may be released from any thread. It saves compute, not memory per generator: a generator keeps no reference to it, but copies the prefix's keys and values into caches of its own (rounded up to a multiple of 256 positions, and twice when it uses guidance). The prepared prompt holds its own copy of the prefix's keys and values, about 115 KB per position on the 8-bit checkpoint (`byteCount` reports the size), until the last reference to it goes away.
+
 ## Streaming decode
 
 To play audio while a generator is still stepping, decode its frames with a `BreezeStreamingDecoder`:
