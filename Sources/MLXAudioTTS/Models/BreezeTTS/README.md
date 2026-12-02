@@ -97,7 +97,7 @@ let generator = try breeze.makeGenerator(
 
 With the same seed, this produces exactly the codes that passing `refAudio` and `refText` to `makeGenerator` produces, because that prepares the prompt the same way on every call. (The backbone is always prefilled in two passes, the prefix and then the text. In bfloat16 that rounds differently from the Python reference's single pass, so seeded output differs from the reference's.) The instruction is not part of the prepared prompt: the text encoder reads the instruction and the target text together, in both directions, so they are encoded together for each generation.
 
-A prepared prompt is immutable. Each generator copies its keys and values before extending them, so any number of generators can share one, stepped in any interleaving. It holds the backbone's keys and values for the prefix (`byteCount` reports the size) until the last reference to it goes away.
+A prepared prompt is immutable, so any number of generators can be made from one and stepped in any interleaving. Like the model, use it only on the thread that runs MLX work; it may be released from any thread. It saves compute, not memory per generator: a generator keeps no reference to it, but copies the prefix's keys and values into caches of its own (rounded up to a multiple of 256 positions, and twice when it uses guidance). The prepared prompt holds its own copy of the prefix's keys and values, about 115 KB per position on the 8-bit checkpoint (`byteCount` reports the size), until the last reference to it goes away.
 
 ## Streaming decode
 

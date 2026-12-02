@@ -175,11 +175,17 @@ public final class BreezeGenerator {
 ///
 /// Make one with ``BreezeTTSModel/preparePrompt(refAudio:refText:)`` and pass
 /// it to ``BreezeTTSModel/makeGenerator(text:instruction:prepared:parameters:cfgScale:)``.
-/// It is immutable: generators copy its keys and values before extending
-/// them, so it can be shared by any number of generators, which may be
-/// stepped in any interleaving. Like the model, it must be used from one
-/// thread at a time. Its memory is released when the last reference to it,
-/// including those held by unfinished generators, goes away.
+///
+/// A prepared prompt is immutable, so any number of generators can be made
+/// from it and stepped in any interleaving. Like the model, use it only on
+/// the thread that runs MLX work; it may be released from any thread.
+///
+/// It saves compute, not memory per generator. A generator holds no
+/// reference to the prepared prompt: it copies the prefix's keys and values
+/// into caches of its own, rounded up to a multiple of 256 positions, and
+/// into two sets of caches when it uses classifier-free guidance. The
+/// prepared prompt's own memory (``byteCount``) is released when the last
+/// reference to it goes away.
 public final class BreezePreparedPrompt: @unchecked Sendable {
     /// The reference clip's codec codes, shaped `[1, frames, numCodebooks]`.
     public let referenceCodes: MLXArray
@@ -190,7 +196,8 @@ public final class BreezePreparedPrompt: @unchecked Sendable {
 
     weak var model: BreezeTTSModel?
     /// Each backbone layer's keys and values after the prefix, exactly
-    /// ``tokenCount`` positions long.
+    /// ``tokenCount`` positions long. No cache ever holds these arrays, so
+    /// no cache update can write to them.
     private let layers: [(keys: MLXArray, values: MLXArray)]
 
     init(
@@ -210,15 +217,23 @@ public final class BreezePreparedPrompt: @unchecked Sendable {
         layers.reduce(referenceCodes.nbytes) { $0 + $1.keys.nbytes + $1.values.nbytes }
     }
 
-    /// Backbone caches that start at the end of the prefix.
+    /// The prepared keys and values themselves, for tests.
+    var keyValueArrays: [MLXArray] {
+        layers.flatMap { [$0.keys, $0.values] }
+    }
+
+    /// New backbone caches holding a copy of the prefix, at offset
+    /// ``tokenCount``.
     ///
-    /// Each cache's buffer is exactly as long as the prefix, so its first
-    /// update allocates a new, larger buffer and copies the prefix into it;
-    /// no update writes to the prepared arrays.
+    /// Each cache gets its keys and values through `update`, which writes
+    /// them into a buffer the cache allocates itself. The caches therefore
+    /// never hold the prepared arrays, and nothing a cache does later, such
+    /// as trimming and overwriting, can change them.
     func makeCache() -> [KVCache] {
         layers.map { layer in
             let cache = KVCacheSimple()
-            cache.state = [layer.keys, layer.values]
+            _ = cache.update(keys: layer.keys, values: layer.values)
+            precondition(cache.offset == tokenCount, "A prepared Breeze cache must start after the prefix")
             return cache
         }
     }

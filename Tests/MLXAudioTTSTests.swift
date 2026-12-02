@@ -2823,7 +2823,9 @@ struct BreezeTTSTests {
     @Test func generatorsSharingAPreparedPromptDoNotChangeIt() throws {
         let model = try makeTinyBreezeModelWithoutEarlyEOS()
         let prepared = Self.tinyPrepared(model)
-        let before = prepared.makeCache().flatMap { $0.state.map { $0.asArray(Float.self) } }
+        // The whole prepared arrays, not only what a cache would read.
+        #expect(prepared.keyValueArrays.allSatisfy { $0.dim(2) == prepared.tokenCount })
+        let before = prepared.keyValueArrays.map { $0.asArray(Float.self) }
         let bytes = prepared.byteCount
         let soloGuided = runToEnd(try Self.tinyClone(model, prepared: prepared, instruction: "Warm", cfgScale: 4, seed: 1, maxFrames: 12))
         let soloPlain = runToEnd(try Self.tinyClone(model, prepared: prepared, instruction: nil, cfgScale: 1, seed: 2, maxFrames: 9))
@@ -2836,11 +2838,119 @@ struct BreezeTTSTests {
         }
         #expect(guided.frames == soloGuided)
         #expect(plain.frames == soloPlain)
-        #expect(prepared.makeCache().flatMap { $0.state.map { $0.asArray(Float.self) } } == before)
+        #expect(prepared.keyValueArrays.map { $0.asArray(Float.self) } == before)
         #expect(prepared.makeCache().allSatisfy { $0.offset == 6 })
         #expect(prepared.byteCount == bytes)
+
+        // A cache trimmed and overwritten in place still leaves them alone.
+        for cache in prepared.makeCache() {
+            cache.trim(3)
+            _ = cache.update(keys: MLXArray.ones([1, 1, 2, 4]), values: MLXArray.ones([1, 1, 2, 4]))
+            eval(cache.state)
+        }
+        #expect(prepared.keyValueArrays.map { $0.asArray(Float.self) } == before)
         // Two layers of keys and values, [1, 1, 6, 4] float32 each, plus the codes.
         #expect(bytes == 2 * 2 * 6 * 4 * 4 + 3 * 4 * 4)
+    }
+
+    /// Records what the stand-in prompt encoders are asked to encode.
+    final class TinyEncoderLog {
+        var texts = [String]()
+        var audioCalls = 0
+    }
+
+    /// Reference codes for the tiny model: three frames of codec tokens,
+    /// none of them the codebook end-of-speech token (0).
+    static var tinyCodes: MLXArray { MLXArray((1...12).map(Int32.init)).reshaped([1, 3, 4]) }
+
+    /// Prompt encoders standing in for the tokenizers: one ID per UTF-8 byte,
+    /// below the text encoder's end-of-image index (31).
+    static func tinyEncoders(_ log: TinyEncoderLog) -> BreezePromptEncoders {
+        BreezePromptEncoders(
+            text: { text in
+                log.texts.append(text)
+                return text.utf8.map { Int($0) % 31 }
+            },
+            audio: { _ in
+                log.audioCalls += 1
+                return tinyCodes
+            }
+        )
+    }
+
+    static func allEqual(_ a: MLXArray, _ b: MLXArray) -> Bool {
+        a.shape == b.shape && (a .== b).all().item(Bool.self)
+    }
+
+    /// The voice-cloning prompt is the reference transcript, the reference
+    /// codes and an all-EOS frame, then the target segment with the
+    /// instruction, and the uncached path lays it out as the cached one does.
+    @Test func voiceCloningPromptLayout() throws {
+        let model = try makeTinyBreezeModelWithoutEarlyEOS()
+        let log = TinyEncoderLog()
+        let encoders = Self.tinyEncoders(log)
+        let ids = { (text: String) in text.utf8.map { Int($0) % 31 } }
+
+        let prepared = try model.preparePrompt(refAudio: MLXArray.zeros([2400]), refText: "ref words", encoders: encoders)
+        #expect(log.texts == ["[S0]ref words"])
+        #expect(log.audioCalls == 1)
+        let refIDs = ids("[S0]ref words")
+        #expect(prepared.tokenCount == refIDs.count + 3 + 1)
+        #expect(Self.allEqual(prepared.referenceCodes, Self.tinyCodes))
+
+        let prefix = try model.referencePrefixEmbeddings(codes: Self.tinyCodes, refText: "ref words", encoders: encoders)
+        let textEnd = refIDs.count
+        #expect(prefix.dim(1) == prepared.tokenCount)
+        #expect(Self.allEqual(prefix[0..., ..<textEnd, 0...], model.textEmbeddings(ids: refIDs)))
+        #expect(Self.allEqual(prefix[0..., textEnd ..< textEnd + 3, 0...], model.backboneModel.embedTokens(Self.tinyCodes)))
+        let eosFrame = MLXArray([Int32](repeating: Int32(model.config.codebookEOSTokenID), count: 4)).reshaped([1, 1, 4])
+        #expect(Self.allEqual(prefix[0..., (prefix.dim(1) - 1)..., 0...], model.backboneModel.embedTokens(eosFrame)))
+
+        // The same generation three ways: uncached, cached, and from the
+        // whole prompt spelled out here and prefilled at once (in float32,
+        // as here, one prefill and a split prefill agree).
+        let settings = GenerateParameters(maxTokens: 15, temperature: 0.9, topP: 1, topK: 50, seed: 4)
+        log.texts = []
+        let uncached = runToEnd(try model.makeGenerator(
+            text: "Hello", instruction: "Warm", refAudio: MLXArray.zeros([2400]), refText: "ref words",
+            parameters: settings, cfgScale: 4, encoders: encoders
+        ))
+        #expect(log.texts == ["[S0]ref words", "[S0]<ins_bos>Warm<ins_eos>Hello", "[S0]Hello"])
+        log.texts = []
+        let cached = runToEnd(try model.makeGenerator(
+            text: "Hello", instruction: "Warm", prepared: prepared, parameters: settings, cfgScale: 4, encoders: encoders
+        ))
+        #expect(log.texts == ["[S0]<ins_bos>Warm<ins_eos>Hello", "[S0]Hello"])
+        let spelledOut = runToEnd(try model.makeGenerator(instruction: "Warm", parameters: settings, cfgScale: 4) { instruction in
+            concatenated([
+                model.textEmbeddings(ids: refIDs),
+                model.backboneModel.embedTokens(Self.tinyCodes),
+                model.backboneModel.embedTokens(eosFrame),
+                model.textEmbeddings(ids: ids(instruction.map { "[S0]<ins_bos>\($0)<ins_eos>Hello" } ?? "[S0]Hello")),
+            ], axis: 1)
+        })
+        #expect(uncached.count == 15)
+        #expect(uncached == spelledOut)
+        #expect(cached == spelledOut)
+    }
+
+    @Test func badSettingsFailBeforeTheReferenceIsEncoded() throws {
+        let model = try makeTinyBreezeModelWithoutEarlyEOS()
+        for (cfgScale, maxTokens, message) in [(Float.nan, 10, "cfgScale"), (1, 0, "maxTokens")] {
+            let log = TinyEncoderLog()
+            do {
+                _ = try model.makeGenerator(
+                    text: "Hello", instruction: nil, refAudio: MLXArray.zeros([2400]), refText: "ref words",
+                    parameters: GenerateParameters(maxTokens: maxTokens, temperature: 0.9, seed: 1),
+                    cfgScale: cfgScale, encoders: Self.tinyEncoders(log)
+                )
+                Issue.record("Bad \(message) should be rejected")
+            } catch AudioGenerationError.invalidInput(let reason) {
+                #expect(reason.contains(message))
+            }
+            #expect(log.audioCalls == 0)
+            #expect(log.texts.isEmpty)
+        }
     }
 
     @Test func aPreparedPromptOnlyWorksWithItsOwnModel() throws {
@@ -3476,8 +3586,10 @@ struct BreezeTTSRealModelTests {
     func generatorsSharingAPreparedPromptMatchSoloRuns() async throws {
         let model = try await breezeRealModel.value
         let prepared = try model.preparePrompt(refAudio: try loadReference(model), refText: Self.referenceText)
+        // The whole prepared arrays, not only what a cache would read.
+        #expect(prepared.keyValueArrays.allSatisfy { $0.dim(2) == prepared.tokenCount })
         func snapshot() -> [[Float]] {
-            prepared.makeCache().flatMap { $0.state.map { $0.asType(.float32).asArray(Float.self) } }
+            prepared.keyValueArrays.map { $0.asType(.float32).asArray(Float.self) }
         }
         let before = snapshot()
         let specs: [(text: String, instruction: String?, cfgScale: Float, seed: UInt64)] = [
