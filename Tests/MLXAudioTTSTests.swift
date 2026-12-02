@@ -2762,6 +2762,102 @@ struct BreezeTTSTests {
         #expect(try frames(penalty: 4, contextSize: 1000) == windowOne)
     }
 
+    /// A stand-in for a voice-cloning prefix: embeddings that every
+    /// prompt of one reference starts with.
+    static func tinyPrefix(key: UInt64 = 50) -> MLXArray {
+        MLXRandom.normal([1, 6, 8], key: MLXRandom.key(key))
+    }
+
+    static func tinyPrepared(_ model: BreezeTTSModel, key: UInt64 = 50) -> BreezePreparedPrompt {
+        model.preparePrompt(prefix: tinyPrefix(key: key), codes: MLXArray.zeros([1, 3, 4], dtype: .int32))
+    }
+
+    /// A generator whose prompt is ``tinyPrefix`` then ``tinyPrompt``, made
+    /// either in one prefill or from a prepared prefix.
+    static func tinyClone(
+        _ model: BreezeTTSModel,
+        prepared: BreezePreparedPrompt?,
+        instruction: String?,
+        cfgScale: Float,
+        seed: UInt64,
+        maxFrames: Int
+    ) throws -> BreezeGenerator {
+        let parameters = GenerateParameters(maxTokens: maxFrames, temperature: 0.9, topP: 1, topK: 50, seed: seed)
+        if let prepared {
+            return try model.makeGenerator(
+                instruction: instruction, prepared: prepared, parameters: parameters, cfgScale: cfgScale
+            ) { tinyPrompt($0, key: 1) }
+        }
+        return try model.makeGenerator(instruction: instruction, parameters: parameters, cfgScale: cfgScale) {
+            concatenated([tinyPrefix(), tinyPrompt($0, key: 1)], axis: 1)
+        }
+    }
+
+    /// In float32, as here, prefilling the prefix and then the target gives
+    /// the same frames as one prefill; in bfloat16 it need not (see the
+    /// real-model test).
+    @Test func preparedPromptGivesTheSameFramesAsOnePrefill() throws {
+        let model = try makeTinyBreezeModelWithoutEarlyEOS()
+        let prepared = Self.tinyPrepared(model)
+        #expect(prepared.tokenCount == 6)
+        for (instruction, cfgScale) in [(nil, 1), ("Warm", 1), ("Warm", 4)] as [(String?, Float)] {
+            let whole = try Self.tinyClone(
+                model, prepared: nil, instruction: instruction, cfgScale: cfgScale, seed: 3, maxFrames: 20
+            )
+            let split = try Self.tinyClone(
+                model, prepared: prepared, instruction: instruction, cfgScale: cfgScale, seed: 3, maxFrames: 20
+            )
+            #expect(split.promptTokenCount == whole.promptTokenCount)
+            let frames = runToEnd(whole)
+            #expect(frames.count == 20)
+            #expect(runToEnd(split) == frames, "instruction \(instruction ?? "nil"), cfgScale \(cfgScale)")
+        }
+        // The prefix matters, or the comparison above would pass trivially.
+        let otherPrefix = Self.tinyPrepared(model, key: 51)
+        #expect(
+            runToEnd(try Self.tinyClone(model, prepared: otherPrefix, instruction: nil, cfgScale: 1, seed: 3, maxFrames: 20))
+                != runToEnd(try Self.tinyClone(model, prepared: prepared, instruction: nil, cfgScale: 1, seed: 3, maxFrames: 20))
+        )
+    }
+
+    @Test func generatorsSharingAPreparedPromptDoNotChangeIt() throws {
+        let model = try makeTinyBreezeModelWithoutEarlyEOS()
+        let prepared = Self.tinyPrepared(model)
+        let before = prepared.makeCache().flatMap { $0.state.map { $0.asArray(Float.self) } }
+        let bytes = prepared.byteCount
+        let soloGuided = runToEnd(try Self.tinyClone(model, prepared: prepared, instruction: "Warm", cfgScale: 4, seed: 1, maxFrames: 12))
+        let soloPlain = runToEnd(try Self.tinyClone(model, prepared: prepared, instruction: nil, cfgScale: 1, seed: 2, maxFrames: 9))
+
+        let guided = try Self.tinyClone(model, prepared: prepared, instruction: "Warm", cfgScale: 4, seed: 1, maxFrames: 12)
+        let plain = try Self.tinyClone(model, prepared: prepared, instruction: nil, cfgScale: 1, seed: 2, maxFrames: 9)
+        while !guided.isFinished || !plain.isFinished {
+            guided.step()
+            plain.step()
+        }
+        #expect(guided.frames == soloGuided)
+        #expect(plain.frames == soloPlain)
+        #expect(prepared.makeCache().flatMap { $0.state.map { $0.asArray(Float.self) } } == before)
+        #expect(prepared.makeCache().allSatisfy { $0.offset == 6 })
+        #expect(prepared.byteCount == bytes)
+        // Two layers of keys and values, [1, 1, 6, 4] float32 each, plus the codes.
+        #expect(bytes == 2 * 2 * 6 * 4 * 4 + 3 * 4 * 4)
+    }
+
+    @Test func aPreparedPromptOnlyWorksWithItsOwnModel() throws {
+        let model = try makeTinyBreezeModelWithoutEarlyEOS()
+        let prepared = Self.tinyPrepared(try makeTinyBreezeModelWithoutEarlyEOS())
+        #expect(throws: AudioGenerationError.self) {
+            _ = try Self.tinyClone(model, prepared: prepared, instruction: nil, cfgScale: 1, seed: 1, maxFrames: 1)
+        }
+        // The public entry points need the tokenizers.
+        #expect(throws: AudioGenerationError.self) {
+            _ = try model.preparePrompt(refAudio: MLXArray.zeros([2400]), refText: "Hello")
+        }
+        #expect(throws: AudioGenerationError.self) {
+            _ = try model.makeGenerator(text: "Hello", prepared: Self.tinyPrepared(model))
+        }
+    }
+
     @Test func sanitizeSeparatesMainModelFromCodecWeights() {
         let depth = MLXArray.ones([2, 2])
         let stale = MLXArray.zeros([2, 2])
@@ -3306,6 +3402,176 @@ struct BreezeTTSRealModelTests {
         let streamed = chunks.flatMap { $0 }
         #expect(streamed.count == whole.count)
         #expect(comparison(streamed, whole).maxDifference < BreezeStreamingDecodeTests.tolerance)
+    }
+
+    static let shortLines = ["Stay with me.", "Take a slow breath in, and let it out."]
+
+    func loadReference(_ model: BreezeTTSModel) throws -> MLXArray {
+        try loadAudioArray(
+            from: URL(fileURLWithPath: try #require(Self.referenceAudioPath)),
+            sampleRate: model.sampleRate
+        ).1
+    }
+
+    /// Compares a prepared reference with the same reference passed
+    /// directly, for whole utterances, with and without an instruction and
+    /// guidance. The codes are not identical: in bfloat16, prefilling the
+    /// prefix and then the target rounds differently from prefilling both at
+    /// once (last hidden state differs by up to about 0.05, against values up
+    /// to 28), and a seeded sample changes within the first frame. The test
+    /// records that as a known issue and prints the divergence.
+    @Test(.enabled(if: BreezeTTSRealModelTests.referenceAudioPath != nil))
+    func preparedPromptReproducesTheUncachedCodes() async throws {
+        let model = try await breezeRealModel.value
+        let reference = try loadReference(model)
+        let prepared = try model.preparePrompt(refAudio: reference, refText: Self.referenceText)
+        let codes = try model.encodeReference(reference)
+        #expect(prepared.referenceCodes.shape == codes.shape)
+        #expect(prepared.referenceCodes.asArray(Int32.self) == codes.asArray(Int32.self))
+        print("Breeze prepared prompt: \(prepared.tokenCount) positions (\(codes.dim(1)) reference frames), \(prepared.byteCount) bytes")
+
+        for text in Self.shortLines + [Self.text] {
+            // The backbone's last hidden state after one prefill and after a
+            // prefix-then-target prefill.
+            let target = try model.targetEmbeddings(text: text, instruction: Self.instruction)
+            let whole = model.backboneModel(
+                inputEmbeddings: concatenated([
+                    try model.referencePrefixEmbeddings(codes: codes, refText: Self.referenceText), target,
+                ], axis: 1),
+                cache: model.backboneModel.makeCache()
+            )[0..., -1, 0...]
+            let split = model.backboneModel(inputEmbeddings: target, cache: prepared.makeCache())[0..., -1, 0...]
+            let difference = abs(whole - split).max().item(Float.self)
+            print("Breeze prepared prompt, \"\(text)\": max |hidden(one prefill) - hidden(prefix, then target)| = \(difference)")
+
+            for (instruction, cfgScale) in [(Self.instruction, 1), (nil, 1), (Self.instruction, 4)] as [(String?, Float)] {
+                let settings = parameters(model, seed: 42, maxFrames: 750)
+                let uncached = runToEnd(try model.makeGenerator(
+                    text: text, instruction: instruction, refAudio: reference, refText: Self.referenceText,
+                    parameters: settings, cfgScale: cfgScale
+                ))
+                let cached = runToEnd(try model.makeGenerator(
+                    text: text, instruction: instruction, prepared: prepared,
+                    parameters: settings, cfgScale: cfgScale
+                ))
+                let firstDifference = zip(uncached, cached).enumerated().first { $0.element.0 != $0.element.1 }?.offset
+                print("Breeze prepared prompt, \"\(text)\", instruction \(instruction != nil), cfg \(cfgScale): \(uncached.count) frames uncached, \(cached.count) cached, identical: \(uncached == cached), first differing frame: \(firstDifference.map(String.init) ?? "none")")
+                withKnownIssue("Prefix-then-target prefill rounds differently from one prefill (lark-vm9.5)", isIntermittent: true) {
+                    #expect(cached == uncached)
+                }
+            }
+        }
+    }
+
+    /// Time to first audio for short lines, broken into its parts, with and
+    /// without a prepared prompt. Slow; runs only with
+    /// `BREEZE_TTFA_BENCHMARK` set. Use a release build.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["BREEZE_TTFA_BENCHMARK"] != nil
+                   && BreezeTTSRealModelTests.referenceAudioPath != nil))
+    func benchmarkTimeToFirstAudio() async throws {
+        let model = try await breezeRealModel.value
+        let reference = try loadReference(model)
+        let rounds = Int(ProcessInfo.processInfo.environment["BREEZE_BENCHMARK_ROUNDS"] ?? "") ?? 7
+        func milliseconds(_ body: () throws -> Void) rethrows -> Double {
+            let start = Date()
+            try body()
+            return Date().timeIntervalSince(start) * 1000
+        }
+        func median(_ values: [Double]) -> Double { values.sorted()[values.count / 2] }
+        func loadAverage() -> String {
+            var load = [Double](repeating: 0, count: 3)
+            getloadavg(&load, 3)
+            return load.map { String(format: "%.2f", $0) }.joined(separator: " ")
+        }
+        /// Steps four frames and decodes them, as a streaming server does
+        /// before it has audio to send; returns (frames ms, decode ms).
+        func firstAudio(_ generator: BreezeGenerator) throws -> (Double, Double) {
+            let decoder = try model.makeStreamingDecoder(chunkFrames: 4)
+            var frames = [[Int32]]()
+            let stepping = milliseconds { for _ in 0..<4 { if let frame = generator.step() { frames.append(frame) } } }
+            var samples = 0
+            let decoding = try milliseconds { samples = try decoder.append(frames: frames).size }
+            #expect(samples == 4 * 1920)
+            return (stepping, decoding)
+        }
+        let prepared = try model.preparePrompt(refAudio: reference, refText: Self.referenceText)
+        print("Breeze TTFA: prepared prompt \(prepared.tokenCount) positions, \(prepared.byteCount) bytes; reference \(reference.dim(0)) samples")
+
+        for text in Self.shortLines {
+            for instruction in [Self.instruction, nil] as [String?] {
+                var parts = [String: [Double]]()
+                func record(_ name: String, _ value: Double) { parts[name, default: []].append(value) }
+                let settings = parameters(model, seed: 42, maxFrames: 750)
+                let load = loadAverage()
+                for round in 0..<(rounds + 1) {
+                    // Each part on its own, evaluated before the next starts.
+                    var codes = MLXArray(0)
+                    let encode = try milliseconds { codes = try model.encodeReference(reference); eval(codes) }
+                    var prefix = MLXArray(0)
+                    let prefixEmbed = try milliseconds {
+                        prefix = try model.referencePrefixEmbeddings(codes: codes, refText: Self.referenceText); eval(prefix)
+                    }
+                    var target = MLXArray(0)
+                    let targetEmbed = try milliseconds {
+                        target = try model.targetEmbeddings(text: text, instruction: instruction); eval(target)
+                    }
+                    let prefixPrefill = milliseconds {
+                        eval(model.backboneModel(inputEmbeddings: prefix, cache: model.backboneModel.makeCache())[0..., -1, 0...])
+                    }
+                    let targetPrefill = milliseconds {
+                        eval(model.backboneModel(inputEmbeddings: target, cache: prepared.makeCache())[0..., -1, 0...])
+                    }
+                    let wholePrefill = milliseconds {
+                        eval(model.backboneModel(
+                            inputEmbeddings: concatenated([prefix, target], axis: 1),
+                            cache: model.backboneModel.makeCache()
+                        )[0..., -1, 0...])
+                    }
+                    // End to end, as a server would: make, step four frames, decode.
+                    var uncached: BreezeGenerator!
+                    let makeUncached = try milliseconds {
+                        uncached = try model.makeGenerator(
+                            text: text, instruction: instruction, refAudio: reference, refText: Self.referenceText,
+                            parameters: settings, cfgScale: 1
+                        )
+                    }
+                    let (uncachedFrames, uncachedDecode) = try firstAudio(uncached)
+                    var cached: BreezeGenerator!
+                    let makeCached = try milliseconds {
+                        cached = try model.makeGenerator(
+                            text: text, instruction: instruction, prepared: prepared, parameters: settings, cfgScale: 1
+                        )
+                    }
+                    let (cachedFrames, cachedDecode) = try firstAudio(cached)
+                    let prepare = try milliseconds {
+                        _ = try model.preparePrompt(refAudio: reference, refText: Self.referenceText)
+                    }
+                    guard round > 0 else { continue } // warm-up
+                    record("encode reference", encode)
+                    record("embed prefix (ref text + codes)", prefixEmbed)
+                    record("prefill prefix", prefixPrefill)
+                    record("embed target (instruction + text)", targetEmbed)
+                    record("prefill target after prefix", targetPrefill)
+                    record("prefill prefix + target at once", wholePrefill)
+                    record("uncached: makeGenerator", makeUncached)
+                    record("uncached: first 4 frames", uncachedFrames)
+                    record("uncached: first decode", uncachedDecode)
+                    record("uncached: TTFA", makeUncached + uncachedFrames + uncachedDecode)
+                    record("cached: makeGenerator", makeCached)
+                    record("cached: first 4 frames", cachedFrames)
+                    record("cached: first decode", cachedDecode)
+                    record("cached: TTFA", makeCached + cachedFrames + cachedDecode)
+                    record("preparePrompt (once per voice)", prepare)
+                }
+                let targetLength = try model.targetEmbeddings(text: text, instruction: instruction).dim(1)
+                print("Breeze TTFA: \"\(text)\", instruction \(instruction != nil), cfg 1, target \(targetLength) positions, \(rounds) rounds, load before \(load), after \(loadAverage())")
+                for name in parts.keys.sorted() {
+                    let values = parts[name]!
+                    print(String(format: "Breeze TTFA:   %@: median %.1f ms (min %.1f, max %.1f)",
+                                 name, median(values), values.min()!, values.max()!))
+                }
+            }
+        }
     }
 
     /// Wall time per second of audio for generating and then decoding the

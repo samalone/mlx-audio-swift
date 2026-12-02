@@ -78,6 +78,27 @@ let audio = try breeze.decode(frames: generator.frames)
 
 Each generator has its own KV caches and its own sampler, and a seeded sampler keeps its own random state, so generators stepped alternately produce the same codes as when each runs alone. `generate` and `generateStream` are built on the same generator.
 
+### Reusing a cloned voice
+
+Every prompt for a cloned voice starts with the same prefix: the reference transcript, the reference clip's codec codes, and an end-of-speech frame. The target text, with any instruction, comes after it. To speak many lines in one voice, prepare the reference once. That encodes the clip and prefills the backbone with the prefix, so each generator then prefills only its own text:
+
+```swift
+let voice = try breeze.preparePrompt(
+    refAudio: referenceAudio,
+    refText: "The exact words spoken in the reference clip."
+)
+let generator = try breeze.makeGenerator(
+    text: "This sentence uses the reference voice.",
+    instruction: "A warm, slow voice",   // optional, per generation
+    prepared: voice,
+    parameters: GenerateParameters(maxTokens: 750, temperature: 0.9, topK: 50, seed: 42)
+)
+```
+
+This is not bit-identical to passing `refAudio` and `refText` to `makeGenerator`, which prefills the prefix and the text in one pass: in bfloat16 the split prefill rounds differently, so the same seed gives a different, equally plausible, rendering. Generations from one prepared prompt are reproducible with a seed. The instruction is not part of the prepared prompt: the text encoder reads the instruction and the target text together, in both directions, so they are encoded together for each generation.
+
+A prepared prompt is immutable. Each generator copies its keys and values before extending them, so any number of generators can share one, stepped in any interleaving. It holds the backbone's keys and values for the prefix (`byteCount` reports the size) until the last reference to it goes away.
+
 ## Streaming decode
 
 To play audio while a generator is still stepping, decode its frames with a `BreezeStreamingDecoder`:

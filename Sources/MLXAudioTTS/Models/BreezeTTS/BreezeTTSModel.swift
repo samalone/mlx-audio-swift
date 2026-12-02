@@ -306,15 +306,112 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         }
     }
 
+    /// Prepares a voice-cloning reference for many generations: encodes the
+    /// clip to codec codes and prefills the backbone with the part of the
+    /// prompt that every generation with this reference shares.
+    ///
+    /// Pass the result to
+    /// ``makeGenerator(text:instruction:prepared:parameters:cfgScale:)``,
+    /// which then prefills only the target text.
+    ///
+    /// The output is not bit-identical to passing `refAudio` and `refText` to
+    /// `makeGenerator`, which prefills the prefix and the target text in one
+    /// pass. Mathematically the two are the same, but in bfloat16 the split
+    /// prefill rounds differently, so a seeded generation takes a different,
+    /// equally likely, path. It is identical to any other generation from the
+    /// same prepared prompt with the same seed.
+    ///
+    /// The instruction is not part of the prepared prompt. The model encodes
+    /// it together with the target text, so it is given to each generation.
+    ///
+    /// A prepared prompt is never changed after it is made, so any number of
+    /// generators, live at once, can share it. It holds the backbone's keys
+    /// and values for the reference (see ``BreezePreparedPrompt/byteCount``)
+    /// until the last reference to it goes away.
+    public func preparePrompt(refAudio: MLXArray, refText: String) throws -> BreezePreparedPrompt {
+        guard tokenizer != nil else {
+            throw AudioGenerationError.modelNotInitialized("Breeze text tokenizer is not loaded")
+        }
+        guard refText.isEmpty == false else {
+            throw AudioGenerationError.invalidInput("Breeze voice cloning needs a reference transcript")
+        }
+        let codes = try encodeReference(refAudio)
+        return preparePrompt(prefix: try referencePrefixEmbeddings(codes: codes, refText: refText), codes: codes)
+    }
+
+    /// Prefills the backbone with `prefix`, the model-independent part of
+    /// ``preparePrompt(refAudio:refText:)``, which tests drive without
+    /// tokenizers.
+    func preparePrompt(prefix: MLXArray, codes: MLXArray) -> BreezePreparedPrompt {
+        let cache = backboneModel.makeCache()
+        // Size each layer's buffer to the prefix exactly, so the prepared
+        // prompt holds no unused cache capacity.
+        for case let layer as KVCacheSimple in cache {
+            layer.step = max(prefix.dim(1), 1)
+        }
+        _ = backboneModel(inputEmbeddings: prefix, cache: cache)
+        let layers = cache.map { layer in
+            let state = layer.state
+            return (keys: state[0], values: state[1])
+        }
+        eval(codes, layers.flatMap { [$0.keys, $0.values] })
+        return BreezePreparedPrompt(
+            model: self,
+            referenceCodes: codes,
+            tokenCount: prefix.dim(1),
+            layers: layers
+        )
+    }
+
+    /// Starts a step-wise generation from a prepared voice-cloning
+    /// reference, prefilling only the target text.
+    ///
+    /// The result is the generator that
+    /// ``makeGenerator(text:instruction:refAudio:refText:parameters:cfgScale:)``
+    /// makes from the reference `prepared` was made from, except for
+    /// rounding: see ``preparePrompt(refAudio:refText:)``. The generator copies the prepared
+    /// keys and values as it extends them, so `prepared` is unchanged and can
+    /// be shared by any number of generators.
+    ///
+    /// - Parameter prepared: A prompt prepared by this model's
+    ///   ``preparePrompt(refAudio:refText:)``.
+    public func makeGenerator(
+        text: String,
+        instruction: String? = nil,
+        prepared: BreezePreparedPrompt,
+        parameters: GenerateParameters? = nil,
+        cfgScale: Float? = nil
+    ) throws -> BreezeGenerator {
+        guard tokenizer != nil else {
+            throw AudioGenerationError.modelNotInitialized("Breeze text tokenizer is not loaded")
+        }
+        guard audioTokenizer != nil else {
+            throw AudioGenerationError.modelNotInitialized("Breeze audio tokenizer is not loaded")
+        }
+        return try makeGenerator(
+            instruction: instruction,
+            prepared: prepared,
+            parameters: parameters,
+            cfgScale: cfgScale
+        ) {
+            try self.targetEmbeddings(text: text, instruction: $0)
+        }
+    }
+
     /// The model-independent part of the public `makeGenerator`, which tests
     /// drive without tokenizers. `prompt` embeds the prompt for an
     /// instruction; it is called with `nil` for the unconditional prompt.
+    /// With `prepared`, `prompt` embeds only what follows the prepared prefix.
     func makeGenerator(
         instruction: String?,
+        prepared: BreezePreparedPrompt? = nil,
         parameters: GenerateParameters?,
         cfgScale: Float?,
         prompt: (String?) throws -> MLXArray
     ) throws -> BreezeGenerator {
+        if let prepared, prepared.model !== self {
+            throw AudioGenerationError.invalidInput("The prepared prompt was made by another Breeze model")
+        }
         let parameters = parameters ?? defaultGenerationParameters
         let cfgScale = cfgScale ?? self.cfgScale
         guard cfgScale.isFinite else {
@@ -329,6 +426,7 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
             : nil
         return BreezeGenerator(
             model: self,
+            prepared: prepared,
             conditionalPrompt: conditionalPrompt,
             unconditionalPrompt: unconditionalPrompt,
             parameters: parameters,
@@ -386,26 +484,47 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         return waveform
     }
 
+    /// The backbone input: the voice-cloning prefix, if there is a
+    /// reference, then the target segment.
     private func promptEmbeddings(
         text: String,
         instruction: String?,
         refAudio: MLXArray?,
         refText: String?
     ) throws -> MLXArray {
+        let target = try targetEmbeddings(text: text, instruction: instruction)
+        guard let refAudio, let refText else { return target }
+        let prefix = try referencePrefixEmbeddings(codes: try encodeReference(refAudio), refText: refText)
+        return concatenated([prefix, target], axis: 1)
+    }
+
+    /// The target segment, `[S0]<ins_bos>instruction<ins_eos>text`, which
+    /// always comes last in the backbone input. The text encoder attends in
+    /// both directions, so the instruction's embeddings depend on the text and
+    /// cannot be computed, or cached, apart from it.
+    func targetEmbeddings(text: String, instruction: String?) throws -> MLXArray {
         guard let tokenizer else {
             throw AudioGenerationError.modelNotInitialized("Breeze text tokenizer is not loaded")
         }
-        var parts = [MLXArray]()
-        if let refAudio, let refText {
-            parts.append(textEmbeddings(for: "[S0]\(refText)", tokenizer: tokenizer))
-            parts.append(try referenceAudioEmbeddings(refAudio))
-            let eos = MLXArray(
-                [Int32](repeating: Int32(config.codebookEOSTokenID), count: config.numCodebooks)
-            ).reshaped([1, 1, config.numCodebooks])
-            parts.append(backboneModel.embedTokens(eos))
+        return textEmbeddings(for: Self.promptText(text: text, instruction: instruction), tokenizer: tokenizer)
+    }
+
+    /// The voice-cloning prefix of the backbone input: the reference
+    /// transcript, the reference clip's codec codes, and a codebook
+    /// end-of-speech frame. It does not depend on the target text or the
+    /// instruction.
+    func referencePrefixEmbeddings(codes: MLXArray, refText: String) throws -> MLXArray {
+        guard let tokenizer else {
+            throw AudioGenerationError.modelNotInitialized("Breeze text tokenizer is not loaded")
         }
-        parts.append(textEmbeddings(for: Self.promptText(text: text, instruction: instruction), tokenizer: tokenizer))
-        return concatenated(parts, axis: 1)
+        let eos = MLXArray(
+            [Int32](repeating: Int32(config.codebookEOSTokenID), count: config.numCodebooks)
+        ).reshaped([1, 1, config.numCodebooks])
+        return concatenated([
+            textEmbeddings(for: "[S0]\(refText)", tokenizer: tokenizer),
+            backboneModel.embedTokens(codes),
+            backboneModel.embedTokens(eos),
+        ], axis: 1)
     }
 
     private func textEmbeddings(for text: String, tokenizer: Tokenizers.Tokenizer) -> MLXArray {
@@ -413,7 +532,8 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         return textEncoderProjection(textEncoder(ids))
     }
 
-    private func referenceAudioEmbeddings(_ reference: MLXArray) throws -> MLXArray {
+    /// Encodes a reference clip to codec codes, shaped `[1, frames, numCodebooks]`.
+    func encodeReference(_ reference: MLXArray) throws -> MLXArray {
         guard let audioTokenizer else {
             throw AudioGenerationError.modelNotInitialized("Breeze audio tokenizer is not loaded")
         }
@@ -428,7 +548,7 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         guard input.dim(0) == 1 else {
             throw AudioGenerationError.invalidInput("Breeze accepts one reference clip per request")
         }
-        return backboneModel.embedTokens(audioTokenizer.encode(input).transposed(0, 2, 1))
+        return audioTokenizer.encode(input).transposed(0, 2, 1)
     }
 
     func maskReservedTokens(_ logits: MLXArray, allowsEOS: Bool) -> MLXArray {
