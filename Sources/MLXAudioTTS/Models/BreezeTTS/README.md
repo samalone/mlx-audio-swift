@@ -47,6 +47,12 @@ You can also set `voice` while cloning to direct the cloned voice. The model use
 
 Set `model.cfgScale` to change the guidance scale (default 4). A scale of 1 turns guidance off: the model then skips the unconditional backbone and depth-decoder passes it otherwise runs alongside the conditional ones.
 
+## Sampling parameters
+
+Breeze reads `maxTokens` (the frame limit), `temperature`, `topP`, `topK`, `minP`, `seed` and `repetitionPenalty` from `GenerateParameters`. The default penalty is 1, which turns it off.
+
+**Breeze ignores `repetitionContextSize`.** As in the Python reference, the repetition penalty applies to the first-codebook token of every frame generated so far in the utterance, not to a window of the last N. Each distinct token is penalized once, however often it occurs; the prompt and the other codebooks, which the depth decoder samples, are not penalized. Changing `repetitionContextSize` does not change Breeze's output.
+
 ## Output and streaming
 
 Breeze returns mono audio at 24 kHz. `generateStream` reports token and timing events while it generates, then yields the decoded waveform as one audio event. `generateStream(..., streamingInterval:)`, which `generateSamplesStream` uses, instead yields an audio event for every `streamingInterval` seconds of audio as soon as it is generated, like the Python reference's `stream=True`; a last audio event holds the rest, if any, and the info event comes after all the audio. See [Streaming decode](#streaming-decode).

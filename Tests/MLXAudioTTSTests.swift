@@ -2724,6 +2724,44 @@ struct BreezeTTSTests {
         #expect(first != other)
     }
 
+    @Test func repetitionPenaltyCoversTheWholeHistoryOncePerToken() throws {
+        // Matches the Python reference's `_apply_repetition_penalty`: every
+        // distinct token in the history is penalized once, however long ago
+        // or however often it occurred, and the rest are untouched.
+        let model = try makeTinyBreezeModel()
+        let logits = MLXArray([4, -4, 2, 1, 0.5] as [Float]).reshaped([1, 5])
+        // Token 0 occurs 31 steps back, beyond the default context of 20;
+        // token 1 repeats; 9 is out of range and is skipped.
+        let history = [0] + Array(repeating: 1, count: 29) + [2, 9]
+        let penalized = model.applyRepetitionPenalty(logits, generatedTokens: history, penalty: 2)
+            .asArray(Float.self)
+        #expect(penalized == [2, -8, 1, 1, 0.5])
+        #expect(model.applyRepetitionPenalty(logits, generatedTokens: history, penalty: 1)
+            .asArray(Float.self) == [4, -4, 2, 1, 0.5])
+    }
+
+    @Test func repetitionContextSizeDoesNotChangeFrames() throws {
+        // Breeze, like the Python reference, has no penalty window. The
+        // penalty itself must change the frames, or the comparison of
+        // context sizes below would pass trivially.
+        let model = try makeTinyBreezeModelWithoutEarlyEOS()
+        func frames(penalty: Float, contextSize: Int) throws -> [[Int32]] {
+            runToEnd(try model.makeGenerator(
+                instruction: nil,
+                parameters: GenerateParameters(
+                    maxTokens: 30, temperature: 0, repetitionPenalty: penalty,
+                    repetitionContextSize: contextSize, seed: 1
+                ),
+                cfgScale: 1
+            ) { tinyPrompt($0, key: 1) })
+        }
+        let unpenalized = try frames(penalty: 1, contextSize: 20)
+        let windowOne = try frames(penalty: 4, contextSize: 1)
+        #expect(windowOne != unpenalized)
+        #expect(try frames(penalty: 4, contextSize: 20) == windowOne)
+        #expect(try frames(penalty: 4, contextSize: 1000) == windowOne)
+    }
+
     @Test func sanitizeSeparatesMainModelFromCodecWeights() {
         let depth = MLXArray.ones([2, 2])
         let stale = MLXArray.zeros([2, 2])
@@ -3122,6 +3160,35 @@ struct BreezeTTSRealModelTests {
         #expect(generator.frames.count == 6)
         #expect(audio.shape == decoded.shape)
         #expect(audio.asArray(Float.self) == decoded.asArray(Float.self))
+    }
+
+    /// Breeze ignores `repetitionContextSize`, as the Python reference does:
+    /// a whole voice-design utterance at penalty 1.1 is the same with a
+    /// context of 20 (the default) or 1. With `BREEZE_REPCTX_SAMPLES_DIR`
+    /// set, writes both renders there.
+    @Test func repetitionContextSizeDoesNotChangeARealRender() async throws {
+        let model = try await breezeRealModel.value
+        func render(contextSize: Int) throws -> [[Int32]] {
+            var settings = parameters(model, seed: 42, maxFrames: 750)
+            settings.repetitionPenalty = 1.1
+            settings.repetitionContextSize = contextSize
+            return runToEnd(try model.makeGenerator(
+                text: Self.text, instruction: Self.instruction, parameters: settings
+            ))
+        }
+        let contextTwenty = try render(contextSize: 20)
+        let contextOne = try render(contextSize: 1)
+        #expect(contextTwenty.count > 20)
+        #expect(contextTwenty == contextOne)
+
+        if let directory = ProcessInfo.processInfo.environment["BREEZE_REPCTX_SAMPLES_DIR"] {
+            let url = URL(fileURLWithPath: directory)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try saveAudioArray(try model.decode(frames: contextTwenty), sampleRate: Double(model.sampleRate),
+                               to: url.appendingPathComponent("design-seed42-pen1.1-ctx20.wav"))
+            try saveAudioArray(try model.decode(frames: contextOne), sampleRate: Double(model.sampleRate),
+                               to: url.appendingPathComponent("design-seed42-pen1.1-ctx1.wav"))
+        }
     }
 
     /// Steps a voice-cloning generation, appending each frame to a streaming

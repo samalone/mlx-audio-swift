@@ -121,6 +121,8 @@ public final class BreezeGenerator {
             let unconditioned = model.lmHead(unconditionalHidden)
             logits = unconditioned + cfgScale * (logits - unconditioned)
         }
+        // The penalty covers the whole first-codebook history, as in the
+        // Python reference; `repetitionContextSize` is deliberately unused.
         logits = model.applyRepetitionPenalty(
             logits,
             generatedTokens: frames.map { Int($0[0]) },
