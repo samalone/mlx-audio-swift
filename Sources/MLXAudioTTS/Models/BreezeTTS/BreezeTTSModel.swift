@@ -203,26 +203,12 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
             if first == config.audioVocabSize { break }
             onToken?(first)
 
-            var frame = [Int32(first)]
-            var depthInputs = [Int32(0), Int32(first)]
-            while frame.count < config.numCodebooks {
-                let ids = MLXArray(depthInputs).reshaped([1, depthInputs.count])
-                var depthLogits = depthDecoder.nextLogits(
-                    tokenIDs: ids,
-                    backboneHiddenState: conditionalHidden
-                )
-                if let unconditionalHidden {
-                    let unconditioned = depthDecoder.nextLogits(
-                        tokenIDs: ids,
-                        backboneHiddenState: unconditionalHidden
-                    )
-                    depthLogits = unconditioned + 4 * (depthLogits - unconditioned)
-                }
-                depthLogits = maskReservedTokens(depthLogits, allowsEOS: false)
-                let next = sample(depthLogits, sampler: sampler)
-                frame.append(Int32(next))
-                depthInputs.append(Int32(next))
-            }
+            let frame = depthTokens(
+                first: first,
+                conditionalHidden: conditionalHidden,
+                unconditionalHidden: unconditionalHidden,
+                sampler: sampler
+            )
             frames.append(frame)
 
             let codebooks = MLXArray(frame).reshaped([1, 1, config.numCodebooks])
@@ -324,6 +310,51 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         }
         let width = allowsEOS ? config.audioVocabSize + 1 : config.audioVocabSize
         return result[0..., ..<width]
+    }
+
+    /// Completes one frame with fresh depth caches and a single host readback.
+    ///
+    /// Each step feeds only the newest token through the depth decoder, and
+    /// sampled tokens stay on the GPU until the frame is done.
+    private func depthTokens(
+        first: Int,
+        conditionalHidden: MLXArray,
+        unconditionalHidden: MLXArray?,
+        sampler: TopPSampler?
+    ) -> [Int32] {
+        let conditionalCache = depthDecoder.model.makeCache()
+        depthDecoder.startFrame(backboneHiddenState: conditionalHidden, cache: conditionalCache)
+        let unconditionalCache = unconditionalHidden.map { hidden in
+            let cache = depthDecoder.model.makeCache()
+            depthDecoder.startFrame(backboneHiddenState: hidden, cache: cache)
+            return cache
+        }
+
+        var token = MLXArray([Int32(first)])
+        var sampled = [MLXArray]()
+        for headIndex in 0..<(config.numCodebooks - 1) {
+            var logits = depthDecoder.stepLogits(
+                cache: conditionalCache,
+                headIndex: headIndex,
+                tokenID: token
+            )
+            if let unconditionalCache {
+                let unconditioned = depthDecoder.stepLogits(
+                    cache: unconditionalCache,
+                    headIndex: headIndex,
+                    tokenID: token
+                )
+                logits = unconditioned + 4 * (logits - unconditioned)
+            }
+            logits = maskReservedTokens(logits, allowsEOS: false)
+            let next = sampler?.sample(logits: logits) ?? argMax(logits, axis: -1)
+            token = next.asType(.int32).reshaped([1])
+            // Start this step on the GPU while the next one is being built.
+            asyncEval(token)
+            sampled.append(token)
+        }
+        guard !sampled.isEmpty else { return [Int32(first)] }
+        return [Int32(first)] + concatenated(sampled).asArray(Int32.self)
     }
 
     private func sample(_ logits: MLXArray, sampler: TopPSampler?) -> Int {

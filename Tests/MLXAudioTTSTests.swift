@@ -2423,6 +2423,47 @@ struct BreezeTTSTests {
         #expect(second.shape == [1, 8])
     }
 
+    @Test func depthDecoderCachedStepsMatchFullPrefix() throws {
+        let config = try JSONDecoder().decode(BreezeDepthDecoderConfig.self, from: Data("""
+        {
+          "vocab_size": 8,
+          "num_codebooks": 4,
+          "audio_embed_size": 4,
+          "backbone_hidden_size": 6,
+          "hidden_size": 8,
+          "num_hidden_layers": 2,
+          "intermediate_size": 16,
+          "num_attention_heads": 2,
+          "num_key_value_heads": 1,
+          "head_dim": 4
+        }
+        """.utf8))
+        let decoder = BreezeDepthDecoder(config: config)
+        try decoder.update(parameters: ModuleParameters.unflattened([
+            ("codebooks_head.weight", MLXRandom.normal([3, 8, 8], key: MLXRandom.key(1)))
+        ]))
+        let hidden = MLXRandom.normal([1, 6], key: MLXRandom.key(2))
+        let tokens: [Int32] = [5, 2, 7]
+
+        let cache = decoder.model.makeCache()
+        decoder.startFrame(backboneHiddenState: hidden, cache: cache)
+        for head in 0..<tokens.count {
+            let prefix = [Int32(0)] + tokens[...head]
+            let full = decoder.nextLogits(
+                tokenIDs: MLXArray(prefix).reshaped([1, prefix.count]),
+                backboneHiddenState: hidden
+            )
+            let stepped = decoder.stepLogits(
+                cache: cache,
+                headIndex: head,
+                tokenID: MLXArray([tokens[head]])
+            )
+            eval(full, stepped)
+            #expect(stepped.shape == [1, 8])
+            #expect(allClose(full, stepped, atol: 1e-4).item(Bool.self))
+        }
+    }
+
     @Test func promptUsesVoiceAsInstruction() {
         #expect(BreezeTTSModel.promptText(text: "Hello", instruction: nil) == "[S0]Hello")
         #expect(

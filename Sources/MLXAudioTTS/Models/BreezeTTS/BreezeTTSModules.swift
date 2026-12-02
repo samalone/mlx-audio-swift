@@ -105,26 +105,30 @@ final class BreezeDepthAttention: Module {
         _output.wrappedValue = Linear(config.numAttentionHeads * config.headDim, config.hiddenSize, bias: false)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
+    func callAsFunction(_ x: MLXArray, cache: KVCache? = nil) -> MLXArray {
         let batch = x.dim(0)
         let length = x.dim(1)
+        let offset = cache?.offset ?? 0
         let queries = rope(
             query(x).reshaped([batch, length, config.numAttentionHeads, config.headDim])
-                .transposed(0, 2, 1, 3)
+                .transposed(0, 2, 1, 3),
+            offset: offset
         )
         let keys = rope(
             key(x).reshaped([batch, length, config.numKeyValueHeads, config.headDim])
-                .transposed(0, 2, 1, 3)
+                .transposed(0, 2, 1, 3),
+            offset: offset
         )
         let values = value(x)
             .reshaped([batch, length, config.numKeyValueHeads, config.headDim])
             .transposed(0, 2, 1, 3)
-        let attended = MLXFast.scaledDotProductAttention(
+        let attended = attentionWithCacheUpdate(
             queries: queries,
             keys: keys,
             values: values,
+            cache: cache,
             scale: scale,
-            mask: .causal
+            mask: length > 1 ? .causal : .none
         )
         return output(attended.transposed(0, 2, 1, 3).reshaped([batch, length, -1]))
     }
@@ -159,8 +163,8 @@ final class BreezeDepthLayer: Module {
         _postAttentionNorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
     }
 
-    func callAsFunction(_ x: MLXArray) -> MLXArray {
-        let attended = x + attention(inputNorm(x))
+    func callAsFunction(_ x: MLXArray, cache: KVCache? = nil) -> MLXArray {
+        let attended = x + attention(inputNorm(x), cache: cache)
         return attended + mlp(postAttentionNorm(attended))
     }
 }
@@ -208,6 +212,20 @@ final class BreezeDepthModel: Module {
         }
         return norm(hidden)
     }
+
+    /// A fresh KV cache for one frame of depth decoding.
+    func makeCache() -> [KVCache] {
+        layers.map { _ in KVCacheSimple() }
+    }
+
+    /// Runs one position through the stack, extending `cache` in place.
+    func step(_ embeddings: MLXArray, cache: [KVCache]) -> MLXArray {
+        var hidden = inputProjector(embeddings)
+        for (layer, layerCache) in zip(layers, cache) {
+            hidden = layer(hidden, cache: layerCache)
+        }
+        return norm(hidden)
+    }
 }
 
 final class BreezeCodebooksHead: Module {
@@ -235,6 +253,24 @@ final class BreezeDepthDecoder: Module {
         let headIndex = tokenIDs.dim(1) - 2
         precondition(headIndex >= 0 && headIndex < codebooksHead.weight.dim(0), "Invalid depth head")
         let hidden = model(tokenIDs, backboneHiddenState: backboneHiddenState)[0..., -1, 0...]
+        return matmul(hidden, codebooksHead.weight[headIndex])
+    }
+
+    /// Seeds a frame's cache with position zero: the backbone hidden state.
+    func startFrame(backboneHiddenState: MLXArray, cache: [KVCache]) {
+        var state = backboneHiddenState
+        if let projector = model.backboneProjector {
+            state = projector(state)
+        }
+        _ = model.step(state.expandedDimensions(axis: 1), cache: cache)
+    }
+
+    /// Predicts codebook `headIndex + 1` from the token at `headIndex`,
+    /// extending `cache` by one position.
+    func stepLogits(cache: [KVCache], headIndex: Int, tokenID: MLXArray) -> MLXArray {
+        precondition(headIndex >= 0 && headIndex < codebooksHead.weight.dim(0), "Invalid depth head")
+        let ids = tokenID.asType(.int32).reshaped([1, 1]) + Int32(headIndex * model.config.vocabSize)
+        let hidden = model.step(model.embedTokens(ids), cache: cache)[0..., -1, 0...]
         return matmul(hidden, codebooksHead.weight[headIndex])
     }
 }
