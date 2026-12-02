@@ -150,7 +150,70 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         }
     }
 
+    /// Streams audio in chunks of `streamingInterval` seconds, as the Python
+    /// reference does with `stream=True`: a ``BreezeStreamingDecoder`` decodes
+    /// each chunk as soon as its frames are generated, and a last audio event
+    /// holds the rest, if any. The info event comes after all the audio. Concatenated,
+    /// the audio events match ``decode(frames:)`` up to floating-point
+    /// rounding for up to 300 frames; see ``BreezeStreamingDecoder``.
+    ///
+    /// The overload without `streamingInterval` yields one audio event holding
+    /// the whole utterance decoded by ``decode(frames:)``.
+    public func generateStream(
+        text: String,
+        voice: String?,
+        refAudio: MaterializedArray?,
+        refText: String?,
+        language: String?,
+        generationParameters: GenerateParameters,
+        streamingInterval: Double
+    ) -> AsyncThrowingStream<AudioGeneration, Error> {
+        _ = language
+        let cfgScale = self.cfgScale
+        return AsyncThrowingStream { continuation in
+            let task = Task { [weak self] in
+                guard let self else {
+                    continuation.finish()
+                    return
+                }
+                do {
+                    let samplesPerFrame = try streamingSamplesPerFrame()
+                    let intervalFrames = streamingInterval * Double(sampleRate) / Double(samplesPerFrame)
+                    // Rejects NaN, infinities, and values too large to convert to Int.
+                    guard streamingInterval.isFinite, streamingInterval > 0,
+                          intervalFrames < Double(Int.max) else {
+                        throw AudioGenerationError.invalidInput("streamingInterval must be positive and finite")
+                    }
+                    let chunkFrames = max(1, Int(intervalFrames))
+                    let result = try generateAudio(
+                        text: text,
+                        instruction: voice,
+                        refAudio: refAudio,
+                        refText: refText,
+                        parameters: generationParameters,
+                        cfgScale: cfgScale,
+                        streamingChunkFrames: chunkFrames,
+                        onToken: { continuation.yield(.token($0)) },
+                        onAudioChunk: { continuation.yield(.audio($0)) }
+                    )
+                    // The rest of the audio comes before the info event, so a
+                    // consumer that stops at the info event has all of it.
+                    if result.audio.size > 0 {
+                        continuation.yield(.audio(result.audio))
+                    }
+                    continuation.yield(.info(result.info))
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { @Sendable _ in task.cancel() }
+        }
+    }
+
     private struct GenerationResult {
+        /// The whole waveform, or when streaming, the samples not yet passed
+        /// to `onAudioChunk`.
         let audio: MLXArray
         let info: AudioGenerationInfo
     }
@@ -162,7 +225,9 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         refText: String?,
         parameters: GenerateParameters,
         cfgScale: Float,
-        onToken: ((Int) -> Void)? = nil
+        streamingChunkFrames: Int? = nil,
+        onToken: ((Int) -> Void)? = nil,
+        onAudioChunk: ((MLXArray) -> Void)? = nil
     ) throws -> GenerationResult {
         let started = Date()
         let generator = try makeGenerator(
@@ -173,15 +238,20 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
             parameters: parameters,
             cfgScale: cfgScale
         )
+        let streamingDecoder = try streamingChunkFrames.map { try makeStreamingDecoder(chunkFrames: $0) }
         let prefillTime = Date().timeIntervalSince(started)
 
         while true {
             if Task.isCancelled { throw CancellationError() }
             guard let frame = generator.step() else { break }
             onToken?(Int(frame[0]))
+            if let streamingDecoder {
+                let samples = try streamingDecoder.append(frames: [frame])
+                if samples.size > 0 { onAudioChunk?(samples) }
+            }
         }
 
-        let audio = try decode(frames: generator.frames)
+        let audio = try streamingDecoder?.finish() ?? decode(frames: generator.frames)
         eval(audio)
 
         let frameCount = generator.frames.count
@@ -264,6 +334,36 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
             parameters: parameters,
             cfgScale: cfgScale
         )
+    }
+
+    /// Starts decoding frames as they are generated. See
+    /// ``BreezeStreamingDecoder``.
+    ///
+    /// - Parameter chunkFrames: How many frames to decode together. The first
+    ///   samples are available after this many frames (80 ms of audio each);
+    ///   larger chunks decode with less overhead per frame. The default of 4
+    ///   (320 ms) costs about twice as much GPU time as decoding the whole
+    ///   utterance at once, a small fraction of generation; single frames
+    ///   cost about four times as much. Must be positive.
+    public func makeStreamingDecoder(chunkFrames: Int = 4) throws -> BreezeStreamingDecoder {
+        guard let audioTokenizer else {
+            throw AudioGenerationError.modelNotInitialized("Breeze audio tokenizer is not loaded")
+        }
+        guard chunkFrames > 0 else {
+            throw AudioGenerationError.invalidInput("chunkFrames must be positive")
+        }
+        return BreezeStreamingDecoder(
+            tokenizer: audioTokenizer,
+            numCodebooks: config.numCodebooks,
+            chunkFrames: chunkFrames
+        )
+    }
+
+    private func streamingSamplesPerFrame() throws -> Int {
+        guard let audioTokenizer else {
+            throw AudioGenerationError.modelNotInitialized("Breeze audio tokenizer is not loaded")
+        }
+        return audioTokenizer.decodeUpsampleRate
     }
 
     /// Decodes codec frames, such as ``BreezeGenerator/frames``, to a mono

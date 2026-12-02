@@ -118,6 +118,36 @@ final class SplitResidualVectorQuantizer: Module {
     }
 }
 
+// MARK: - Streaming decode state
+
+/// The state that streaming decode carries from one call to the next: the
+/// left context of each causal convolution, the overlap-add tail of each
+/// transposed convolution, and the pre-transformer's KV caches.
+///
+/// It lives outside the decoder modules so that one decoder can serve several
+/// streams: each stream passes its own state to
+/// ``Qwen3TTSSpeechTokenizerDecoder/streamingStep(_:state:)``.
+final class Qwen3TTSDecoderStreamingState {
+    var transformerCache: [any KVCache]?
+    private var buffers: [ObjectIdentifier: MLXArray] = [:]
+
+    /// The buffer that `layer` keeps between steps.
+    subscript(layer: AnyObject) -> MLXArray? {
+        get { buffers[ObjectIdentifier(layer)] }
+        set { buffers[ObjectIdentifier(layer)] = newValue }
+    }
+
+    /// Every array the state holds, for evaluating it along with a step's output.
+    var arrays: [MLXArray] {
+        Array(buffers.values) + (transformerCache ?? []).flatMap { $0.innerState() }
+    }
+
+    func reset() {
+        transformerCache = nil
+        buffers.removeAll()
+    }
+}
+
 // MARK: - Causal Convolutions
 
 /// Container for depthwise conv weights to match PyTorch key structure
@@ -140,7 +170,6 @@ final class CausalConv1d: Module {
     let effectiveKernelSize: Int
     let dilation: Int
     let paddingAmount: Int
-    var streamBuffer: MLXArray?
 
     // Use either regular conv or depthwise weight
     @ModuleInfo var conv: Module
@@ -198,17 +227,17 @@ final class CausalConv1d: Module {
     }
 
     /// Incremental decode path that only consumes new time steps.
-    func step(_ x: MLXArray) -> MLXArray {
+    func step(_ x: MLXArray, state: Qwen3TTSDecoderStreamingState) -> MLXArray {
         // x: [batch, channels, new_time] (NCL format)
         var result = x
         if paddingAmount > 0 {
-            if let streamBuffer {
-                result = concatenated([streamBuffer, result], axis: -1)
+            if let buffer = state[self] {
+                result = concatenated([buffer, result], axis: -1)
             } else {
                 result = padded(result, widths: [.init(0), .init(0), .init((paddingAmount, 0))])
             }
             let start = max(0, result.dim(2) - paddingAmount)
-            streamBuffer = result[0..., 0..., start...]
+            state[self] = result[0..., 0..., start...]
         }
 
         if groups == 1 {
@@ -226,10 +255,6 @@ final class CausalConv1d: Module {
             let out = (windows * w.reshaped(1, channels, 1, kSize)).sum(axis: -1)
             return out + dwConv.bias.reshaped(1, channels, 1)
         }
-    }
-
-    func resetState() {
-        streamBuffer = nil
     }
 }
 
@@ -282,19 +307,15 @@ final class ConvNeXtBlock: Module {
         return residual + h
     }
 
-    func step(_ x: MLXArray) -> MLXArray {
+    func step(_ x: MLXArray, state: Qwen3TTSDecoderStreamingState) -> MLXArray {
         let residual = x
-        var h = dwconv.step(x)
+        var h = dwconv.step(x, state: state)
         h = h.transposed(0, 2, 1)
         h = norm(h)
         h = gelu(pwconv1(h))
         h = gamma * pwconv2(h)
         h = h.transposed(0, 2, 1)
         return residual + h
-    }
-
-    func resetState() {
-        dwconv.resetState()
     }
 }
 
@@ -520,13 +541,8 @@ final class DecoderResidualUnit: Module {
         x + conv2(act2(conv1(act1(x))))
     }
 
-    func step(_ x: MLXArray) -> MLXArray {
-        x + conv2.step(act2(conv1.step(act1(x))))
-    }
-
-    func resetState() {
-        conv1.resetState()
-        conv2.resetState()
+    func step(_ x: MLXArray, state: Qwen3TTSDecoderStreamingState) -> MLXArray {
+        x + conv2.step(act2(conv1.step(act1(x), state: state)), state: state)
     }
 }
 
@@ -534,7 +550,6 @@ final class DecoderResidualUnit: Module {
 final class DecoderBlockUpsample: Module {
     @ModuleInfo var conv: ConvTransposed1d
     let trimRight: Int
-    var overflow: MLXArray?
 
     init(inDim: Int, outDim: Int, upsampleRate: Int) {
         let kernelSize = 2 * upsampleRate
@@ -551,10 +566,10 @@ final class DecoderBlockUpsample: Module {
         return h
     }
 
-    func step(_ x: MLXArray) -> MLXArray {
+    func step(_ x: MLXArray, state: Qwen3TTSDecoderStreamingState) -> MLXArray {
         var h = conv(x.transposed(0, 2, 1)).transposed(0, 2, 1)
 
-        if let overflow {
+        if let overflow = state[self] {
             let overlapLen = overflow.dim(2)
             let overlap = h[0..., 0..., ..<overlapLen] + overflow
             let tailStart = min(overlapLen, h.dim(2))
@@ -569,16 +584,12 @@ final class DecoderBlockUpsample: Module {
         if trimRight > 0 {
             let split = max(0, h.dim(2) - trimRight)
             let tail = h[0..., 0..., split...]
-            overflow = conv.bias.map { tail - $0.reshaped(1, -1, 1) } ?? tail
+            state[self] = conv.bias.map { tail - $0.reshaped(1, -1, 1) } ?? tail
             h = h[0..., 0..., ..<split]
         } else {
-            overflow = nil
+            state[self] = nil
         }
         return h
-    }
-
-    func resetState() {
-        overflow = nil
     }
 }
 
@@ -609,31 +620,20 @@ final class DecoderBlock: Module {
         return h
     }
 
-    func step(_ x: MLXArray) -> MLXArray {
+    func step(_ x: MLXArray, state: Qwen3TTSDecoderStreamingState) -> MLXArray {
         var h = x
         if let snake = block[0] as? SnakeBeta {
             h = snake(h)
         }
         if let upsample = block[1] as? DecoderBlockUpsample {
-            h = upsample.step(h)
+            h = upsample.step(h, state: state)
         }
         for layer in block.dropFirst(2) {
             if let resUnit = layer as? DecoderResidualUnit {
-                h = resUnit.step(h)
+                h = resUnit.step(h, state: state)
             }
         }
         return h
-    }
-
-    func resetState() {
-        if let upsample = block[1] as? DecoderBlockUpsample {
-            upsample.resetState()
-        }
-        for layer in block.dropFirst(2) {
-            if let resUnit = layer as? DecoderResidualUnit {
-                resUnit.resetState()
-            }
-        }
     }
 }
 
@@ -641,7 +641,6 @@ final class DecoderBlock: Module {
 final class DecoderInitialConv: Module {
     @ModuleInfo var conv: MLXNN.Conv1d
     let kernelSize: Int
-    var streamBuffer: MLXArray?
 
     init(latentDim: Int, decoderDim: Int, kernelSize: Int = 7) {
         _conv.wrappedValue = MLXNN.Conv1d(inputChannels: latentDim, outputChannels: decoderDim, kernelSize: kernelSize, padding: 0)
@@ -654,23 +653,19 @@ final class DecoderInitialConv: Module {
         return conv(h.transposed(0, 2, 1)).transposed(0, 2, 1)
     }
 
-    func step(_ x: MLXArray) -> MLXArray {
+    func step(_ x: MLXArray, state: Qwen3TTSDecoderStreamingState) -> MLXArray {
         var h = x
         let padding = kernelSize - 1
         if padding > 0 {
-            if let streamBuffer {
-                h = concatenated([streamBuffer, h], axis: -1)
+            if let buffer = state[self] {
+                h = concatenated([buffer, h], axis: -1)
             } else {
                 h = padded(h, widths: [.init(0), .init(0), .init((padding, 0))])
             }
             let start = max(0, h.dim(2) - padding)
-            streamBuffer = h[0..., 0..., start...]
+            state[self] = h[0..., 0..., start...]
         }
         return conv(h.transposed(0, 2, 1)).transposed(0, 2, 1)
-    }
-
-    func resetState() {
-        streamBuffer = nil
     }
 }
 
@@ -697,7 +692,6 @@ final class DecoderOutputSnake: Module {
 final class DecoderOutputConv: Module {
     @ModuleInfo var conv: MLXNN.Conv1d
     let kernelSize: Int
-    var streamBuffer: MLXArray?
 
     init(channels: Int, kernelSize: Int = 7) {
         _conv.wrappedValue = MLXNN.Conv1d(inputChannels: channels, outputChannels: 1, kernelSize: kernelSize, padding: 0)
@@ -709,23 +703,19 @@ final class DecoderOutputConv: Module {
         return conv(h.transposed(0, 2, 1)).transposed(0, 2, 1)
     }
 
-    func step(_ x: MLXArray) -> MLXArray {
+    func step(_ x: MLXArray, state: Qwen3TTSDecoderStreamingState) -> MLXArray {
         var h = x
         let padding = kernelSize - 1
         if padding > 0 {
-            if let streamBuffer {
-                h = concatenated([streamBuffer, h], axis: -1)
+            if let buffer = state[self] {
+                h = concatenated([buffer, h], axis: -1)
             } else {
                 h = padded(h, widths: [.init(0), .init(0), .init((padding, 0))])
             }
             let start = max(0, h.dim(2) - padding)
-            streamBuffer = h[0..., 0..., start...]
+            state[self] = h[0..., 0..., start...]
         }
         return conv(h.transposed(0, 2, 1)).transposed(0, 2, 1)
-    }
-
-    func resetState() {
-        streamBuffer = nil
     }
 }
 
@@ -771,21 +761,13 @@ final class UpsampleLayer: Module {
         return h
     }
 
-    func step(_ x: MLXArray) -> MLXArray {
+    func step(_ x: MLXArray, state: Qwen3TTSDecoderStreamingState) -> MLXArray {
         var h = x
         for layer in layers {
             if let ct = layer as? CausalTransposeConv1d { h = ct(h) }
-            else if let cn = layer as? ConvNeXtBlock { h = cn.step(h) }
+            else if let cn = layer as? ConvNeXtBlock { h = cn.step(h, state: state) }
         }
         return h
-    }
-
-    func resetState() {
-        for layer in layers {
-            if let cn = layer as? ConvNeXtBlock {
-                cn.resetState()
-            }
-        }
     }
 }
 
@@ -892,7 +874,10 @@ final class Qwen3TTSSpeechTokenizerEncoder: Module {
 final class Qwen3TTSSpeechTokenizerDecoder: Module {
     let config: Qwen3TTSTokenizerDecoderConfig
     let totalUpsample: Int
-    var transformerCache: [any KVCache]?
+    /// The state for ``streamingStep(_:)``, the decoder's own single stream.
+    /// Callers that run several streams through one decoder use
+    /// ``streamingStep(_:state:)`` with a state each instead.
+    private let sharedStreamingState = Qwen3TTSDecoderStreamingState()
 
     @ModuleInfo(key: "pre_transformer") var preTransformer: DecoderTransformer
     @ModuleInfo var quantizer: SplitResidualVectorQuantizer
@@ -950,25 +935,7 @@ final class Qwen3TTSSpeechTokenizerDecoder: Module {
     }
 
     func resetStreamingState() {
-        transformerCache = nil
-        preConv.resetState()
-        for layer in upsample {
-            layer.resetState()
-        }
-
-        if let initConv = decoder.first as? DecoderInitialConv {
-            initConv.resetState()
-        }
-        if decoder.count > 2 {
-            for layer in decoder[1 ..< (decoder.count - 2)] {
-                if let block = layer as? DecoderBlock {
-                    block.resetState()
-                }
-            }
-        }
-        if let outConv = decoder.last as? DecoderOutputConv {
-            outConv.resetState()
-        }
+        sharedStreamingState.reset()
     }
 
     /// Primes the streaming state with the tail of the reference codes ([batch, quantizers, time]), so the
@@ -980,31 +947,42 @@ final class Qwen3TTSSpeechTokenizerDecoder: Module {
         _ = streamingStep(referenceCodes[0..., 0..., max(0, time - contextSize)...])
     }
 
-    /// Incrementally decode only new codec tokens.
+    /// Incrementally decode only new codec tokens, using the decoder's own
+    /// streaming state.
     func streamingStep(_ codes: MLXArray) -> MaterializedArray {
-        if transformerCache == nil {
-            transformerCache = preTransformer.makeCache()
+        streamingStep(codes, state: sharedStreamingState).materialized()
+    }
+
+    /// Incrementally decodes only new codec tokens ([batch, quantizers, time]),
+    /// carrying the left context in `state` rather than in the decoder, and
+    /// returns `time * totalUpsample` samples ([batch, 1, samples]).
+    ///
+    /// The decoder is causal, so each call's samples are final: later codes
+    /// never change them. The result is lazy, as is the updated `state`.
+    func streamingStep(_ codes: MLXArray, state: Qwen3TTSDecoderStreamingState) -> MLXArray {
+        if state.transformerCache == nil {
+            state.transformerCache = preTransformer.makeCache()
         }
 
         var hidden = quantizer.decode(codes) // [batch, codebook_dim, time]
-        hidden = preConv.step(hidden) // [batch, latent_dim, time]
+        hidden = preConv.step(hidden, state: state) // [batch, latent_dim, time]
         hidden = hidden.transposed(0, 2, 1) // [batch, time, latent_dim]
 
-        hidden = preTransformer(hidden, cache: transformerCache)
+        hidden = preTransformer(hidden, cache: state.transformerCache)
         hidden = hidden.transposed(0, 2, 1) // [batch, latent_dim, time]
 
         for layer in upsample {
-            hidden = layer.step(hidden)
+            hidden = layer.step(hidden, state: state)
         }
 
         var wav = hidden
         if let initConv = decoder.first as? DecoderInitialConv {
-            wav = initConv.step(wav)
+            wav = initConv.step(wav, state: state)
         }
         if decoder.count > 2 {
             for layer in decoder[1 ..< (decoder.count - 2)] {
                 if let block = layer as? DecoderBlock {
-                    wav = block.step(wav)
+                    wav = block.step(wav, state: state)
                 }
             }
         }
@@ -1012,11 +990,10 @@ final class Qwen3TTSSpeechTokenizerDecoder: Module {
             wav = snake(wav)
         }
         if let outConv = decoder.last as? DecoderOutputConv {
-            wav = outConv.step(wav)
+            wav = outConv.step(wav, state: state)
         }
 
-        let clipped = clip(wav, min: -1, max: 1)
-        return clipped.materialized()
+        return clip(wav, min: -1, max: 1)
     }
 
     func chunkedDecode(_ codes: MLXArray, chunkSize: Int = 300, leftContextSize: Int = 25) -> MLXArray {

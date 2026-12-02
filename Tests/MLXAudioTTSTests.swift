@@ -2743,6 +2743,260 @@ struct BreezeTTSTests {
 }
 
 
+/// A tiny Breeze model with a randomly initialized codec decoder: four
+/// codebooks of 16 codes, 24 samples per frame, and an 8-frame attention
+/// window, so short frame lists already exercise the rotating KV cache.
+private func makeTinyBreezeModelWithCodec(slidingWindow: Int = 8) throws -> BreezeTTSModel {
+    let model = try makeTinyBreezeModel()
+    let json = """
+    {
+      "decode_upsample_rate": 24,
+      "decoder_config": {
+        "latent_dim": 16, "codebook_dim": 8, "codebook_size": 16, "decoder_dim": 32,
+        "hidden_size": 16, "intermediate_size": 32, "head_dim": 8,
+        "num_attention_heads": 2, "num_key_value_heads": 2, "num_hidden_layers": 2,
+        "num_quantizers": 4, "num_semantic_quantizers": 1, "sliding_window": \(slidingWindow),
+        "upsample_rates": [2, 3], "upsampling_ratios": [2, 2]
+      }
+    }
+    """
+    let config = try JSONDecoder().decode(Qwen3TTSTokenizerConfig.self, from: Data(json.utf8))
+    let tokenizer = Qwen3TTSSpeechTokenizer(config: config)
+    // Every weight random, with matrices scaled by their fan-in so that the
+    // signal neither vanishes nor saturates through the layers.
+    let parameters = tokenizer.parameters().flattened().enumerated().map { index, entry in
+        let (key, value) = entry
+        let name = key.split(separator: ".").last.map(String.init) ?? key
+        if name.hasPrefix("_") {
+            return (key, value)
+        }
+        if name == "cluster_usage" {
+            return (key, MLXArray.ones(value.shape))
+        }
+        let noise = MLXRandom.normal(value.shape, key: MLXRandom.key(UInt64(1000 + index)))
+        if name == "embedding_sum" {
+            return (key, noise)
+        }
+        if value.ndim == 1 {
+            return (key, key.hasSuffix("norm.weight") ? 1 + 0.1 * noise : 0.1 * noise)
+        }
+        let fanIn = value.shape.dropFirst().reduce(1, *)
+        // The output convolution is quieter, to keep clear of the clip.
+        let gain: Float = key.hasPrefix("decoder.decoder.4.") ? 0.05 : 1
+        return (key, gain * noise / Float(fanIn).squareRoot())
+    }
+    try tokenizer.update(parameters: ModuleParameters.unflattened(parameters), verify: .all)
+    eval(tokenizer.parameters())
+    model.audioTokenizer = tokenizer
+    return model
+}
+
+private func randomBreezeFrames(_ count: Int, key: UInt64) -> [[Int32]] {
+    let codes = MLXRandom.randInt(low: 0, high: 16, [count, 4], key: MLXRandom.key(key))
+        .asType(.int32).asArray(Int32.self)
+    return (0..<count).map { Array(codes[($0 * 4)..<($0 * 4 + 4)]) }
+}
+
+/// Streams `frames` through a new decoder, appending `cadence` frames at a
+/// time, and returns everything the decoder returned, in order.
+private func streamDecode(
+    _ model: BreezeTTSModel,
+    _ frames: [[Int32]],
+    chunkFrames: Int,
+    cadence: Int
+) throws -> [Float] {
+    let decoder = try model.makeStreamingDecoder(chunkFrames: chunkFrames)
+    var samples = [Float]()
+    for start in stride(from: 0, to: frames.count, by: cadence) {
+        let batch = Array(frames[start..<min(start + cadence, frames.count)])
+        samples += try decoder.append(frames: batch).asArray(Float.self)
+    }
+    samples += try decoder.finish().asArray(Float.self)
+    return samples
+}
+
+/// Largest absolute difference, and signal-to-noise ratio in decibels with
+/// `reference` as the signal and the difference as the noise.
+private func comparison(_ samples: [Float], _ reference: [Float]) -> (maxDifference: Float, snr: Double) {
+    var maxDifference: Float = 0
+    var signal = 0.0
+    var noise = 0.0
+    for (sample, expected) in zip(samples, reference) {
+        maxDifference = max(maxDifference, abs(sample - expected))
+        signal += Double(expected) * Double(expected)
+        noise += Double(sample - expected) * Double(sample - expected)
+    }
+    return (maxDifference, noise == 0 ? .infinity : 10 * log10(signal / noise))
+}
+
+@Suite("BreezeTTS streaming decode")
+struct BreezeStreamingDecodeTests {
+    /// Decoding a frame list in pieces rounds differently from decoding it in
+    /// one pass. The largest differences measured were 8.5e-7 on this tiny
+    /// codec and 5.8e-6 (SNR 121 dB) on the real Breeze codec, so this allows
+    /// more than ten times that while staying far below anything audible:
+    /// 1e-4 of full scale is -80 dBFS.
+    static let tolerance: Float = 1e-4
+
+    @Test func decodedOutputDependsOnTheCodesAndIsNotClipped() throws {
+        // Guards the comparisons below against a codec that ignores its input
+        // or saturates.
+        let model = try makeTinyBreezeModelWithCodec()
+        let first = try model.decode(frames: randomBreezeFrames(20, key: 1)).asArray(Float.self)
+        let second = try model.decode(frames: randomBreezeFrames(20, key: 2)).asArray(Float.self)
+        #expect(first.count == 20 * 24)
+        #expect(first.allSatisfy { $0.isFinite && abs($0) < 0.99 })
+        #expect(first.contains { abs($0) > 1e-3 })
+        #expect(comparison(first, second).maxDifference > 1e-2)
+        // 20 frames span more than the 8-frame attention window, so a wider
+        // window changes the output: the transformer's context matters.
+        let wider = try makeTinyBreezeModelWithCodec(slidingWindow: 64)
+            .decode(frames: randomBreezeFrames(20, key: 1)).asArray(Float.self)
+        #expect(comparison(first, wider).maxDifference > 1e-3)
+    }
+
+    @Test func outputIsTheSameForEveryAppendCadence() throws {
+        let model = try makeTinyBreezeModelWithCodec()
+        let frames = randomBreezeFrames(40, key: 3)
+        for chunkFrames in [1, 3] {
+            let everyFrame = try streamDecode(model, frames, chunkFrames: chunkFrames, cadence: 1)
+            #expect(everyFrame.count == 40 * 24)
+            for cadence in [2, 5, 7, 40] {
+                let other = try streamDecode(model, frames, chunkFrames: chunkFrames, cadence: cadence)
+                #expect(other == everyFrame, "chunkFrames \(chunkFrames), cadence \(cadence)")
+            }
+        }
+    }
+
+    @Test(arguments: [1, 4, 7])
+    func interleavedStreamsMatchSoloStreams(chunkFrames: Int) throws {
+        let model = try makeTinyBreezeModelWithCodec()
+        let firstFrames = randomBreezeFrames(23, key: 4)
+        let secondFrames = randomBreezeFrames(17, key: 5)
+        let soloFirst = try streamDecode(model, firstFrames, chunkFrames: chunkFrames, cadence: 1)
+        let soloSecond = try streamDecode(model, secondFrames, chunkFrames: chunkFrames, cadence: 1)
+
+        let first = try model.makeStreamingDecoder(chunkFrames: chunkFrames)
+        let second = try model.makeStreamingDecoder(chunkFrames: chunkFrames)
+        var firstSamples = [Float]()
+        var secondSamples = [Float]()
+        for index in 0..<max(firstFrames.count, secondFrames.count) {
+            if index < firstFrames.count {
+                firstSamples += try first.append(frames: [firstFrames[index]]).asArray(Float.self)
+            }
+            if index < secondFrames.count {
+                secondSamples += try second.append(frames: [secondFrames[index]]).asArray(Float.self)
+            }
+        }
+        firstSamples += try first.finish().asArray(Float.self)
+        secondSamples += try second.finish().asArray(Float.self)
+        #expect(firstSamples == soloFirst)
+        #expect(secondSamples == soloSecond)
+        #expect(soloFirst.count == 23 * 24)
+        #expect(soloSecond.count == 17 * 24)
+    }
+
+    @Test func wholeDecodesBetweenAppendsLeaveAStreamUnchanged() throws {
+        let model = try makeTinyBreezeModelWithCodec()
+        let frames = randomBreezeFrames(23, key: 10)
+        let other = randomBreezeFrames(11, key: 11)
+        let solo = try streamDecode(model, frames, chunkFrames: 3, cadence: 1)
+        let soloWhole = try model.decode(frames: other).asArray(Float.self)
+
+        let decoder = try model.makeStreamingDecoder(chunkFrames: 3)
+        var samples = [Float]()
+        for frame in frames {
+            samples += try decoder.append(frames: [frame]).asArray(Float.self)
+            #expect(try model.decode(frames: other).asArray(Float.self) == soloWhole)
+        }
+        samples += try decoder.finish().asArray(Float.self)
+        #expect(samples == solo)
+    }
+
+    @Test func streamedOutputMatchesWholeDecodeWithinTolerance() throws {
+        let model = try makeTinyBreezeModelWithCodec()
+        // 40 frames is five attention windows, so the rotating KV cache wraps.
+        let frames = randomBreezeFrames(40, key: 6)
+        let whole = try model.decode(frames: frames).asArray(Float.self)
+        for chunkFrames in [1, 2, 5, 40] {
+            let streamed = try streamDecode(model, frames, chunkFrames: chunkFrames, cadence: 1)
+            #expect(streamed.count == whole.count)
+            let result = comparison(streamed, whole)
+            print("Breeze tiny codec, chunkFrames \(chunkFrames): max |streamed - whole| = \(result.maxDifference), SNR = \(result.snr) dB")
+            #expect(result.maxDifference < Self.tolerance, "chunkFrames \(chunkFrames)")
+        }
+    }
+
+    @Test func firstSamplesArriveAfterOneChunk() throws {
+        let model = try makeTinyBreezeModelWithCodec()
+        let frames = randomBreezeFrames(10, key: 7)
+        for chunkFrames in [1, 4] {
+            let decoder = try model.makeStreamingDecoder(chunkFrames: chunkFrames)
+            #expect(decoder.samplesPerFrame == 24)
+            var counts = [Int]()
+            for frame in frames {
+                counts.append(try decoder.append(frames: [frame]).size)
+            }
+            let tail = try decoder.finish().size
+            let expected = (1...10).map { $0 % chunkFrames == 0 ? chunkFrames * 24 : 0 }
+            #expect(counts == expected, "chunkFrames \(chunkFrames)")
+            #expect(tail == (10 % chunkFrames) * 24)
+            #expect(decoder.decodedFrameCount == 10)
+        }
+    }
+
+    @Test func finishReleasesTheStateAndEndsTheStream() throws {
+        let model = try makeTinyBreezeModelWithCodec()
+        let decoder = try model.makeStreamingDecoder(chunkFrames: 4)
+        _ = try decoder.append(frames: randomBreezeFrames(6, key: 8))
+        #expect(!decoder.hasReleasedState)
+        #expect(decoder.appendedFrameCount == 6)
+        #expect(decoder.decodedFrameCount == 4)
+        #expect(try decoder.finish().size == 2 * 24)
+        #expect(decoder.isFinished)
+        #expect(decoder.hasReleasedState)
+        #expect(decoder.decodedFrameCount == 6)
+        #expect(try decoder.finish().size == 0)
+        #expect(throws: AudioGenerationError.self) {
+            _ = try decoder.append(frames: randomBreezeFrames(1, key: 9))
+        }
+    }
+
+    @Test func rejectsMalformedFramesAndChunkSizes() throws {
+        let model = try makeTinyBreezeModelWithCodec()
+        #expect(throws: AudioGenerationError.self) { _ = try model.makeStreamingDecoder(chunkFrames: 0) }
+        let decoder = try model.makeStreamingDecoder()
+        #expect(throws: AudioGenerationError.self) { _ = try decoder.append(frames: [[1, 2, 3]]) }
+        // Codes outside 0..<16, the tiny codec's codebook size, in any codebook.
+        for bad: [Int32] in [[-1, 0, 0, 0], [0, 0, 16, 0], [0, 0, 0, Int32.max]] {
+            #expect(throws: AudioGenerationError.self) {
+                _ = try decoder.append(frames: [[1, 2, 3, 4], bad])
+            }
+        }
+        #expect(decoder.appendedFrameCount == 0)
+        // A rejected call keeps none of its frames.
+        #expect(try decoder.append(frames: randomBreezeFrames(4, key: 12)).size == 4 * 24)
+        #expect(throws: AudioGenerationError.self) { _ = try makeTinyBreezeModel().makeStreamingDecoder() }
+    }
+
+    @Test func generateStreamRejectsIntervalsThatAreNotPositiveAndFinite() async throws {
+        // A finite interval too large to convert to a frame count used to trap.
+        let model = try makeTinyBreezeModelWithCodec()
+        for interval in [0, -1, .nan, .infinity, 1e300] as [Double] {
+            do {
+                for try await _ in model.generateStream(
+                    text: "Hello", voice: nil, refAudio: nil, refText: nil, language: nil,
+                    generationParameters: model.defaultGenerationParameters,
+                    streamingInterval: interval
+                ) {}
+                Issue.record("streamingInterval \(interval) should be rejected")
+            } catch AudioGenerationError.invalidInput(let message) {
+                #expect(message.contains("streamingInterval"))
+            }
+        }
+    }
+}
+
 /// The Breeze checkpoint for the real-model tests, from `BREEZE_MODEL_DIR`.
 /// Through xcodebuild, set `TEST_RUNNER_BREEZE_MODEL_DIR`.
 private let breezeModelDirectory = ProcessInfo.processInfo.environment["BREEZE_MODEL_DIR"]
@@ -2868,6 +3122,199 @@ struct BreezeTTSRealModelTests {
         #expect(generator.frames.count == 6)
         #expect(audio.shape == decoded.shape)
         #expect(audio.asArray(Float.self) == decoded.asArray(Float.self))
+    }
+
+    /// Steps a voice-cloning generation, appending each frame to a streaming
+    /// decoder as it is produced, and checks the streamed audio against
+    /// `decode(frames:)` of the same frames. With
+    /// `BREEZE_STREAMING_SAMPLES_DIR` set, writes both waveforms there.
+    @Test(.enabled(if: BreezeTTSRealModelTests.referenceAudioPath != nil))
+    func streamedDecodeWhileSteppingMatchesWholeDecode() async throws {
+        let model = try await breezeRealModel.value
+        let reference = try loadAudioArray(
+            from: URL(fileURLWithPath: try #require(Self.referenceAudioPath)),
+            sampleRate: model.sampleRate
+        ).1
+        let generator = try model.makeGenerator(
+            text: Self.text,
+            refAudio: reference,
+            refText: Self.referenceText,
+            parameters: parameters(model, seed: 42, maxFrames: 750)
+        )
+        let decoder = try model.makeStreamingDecoder()
+        #expect(decoder.chunkFrames == 4)
+        #expect(decoder.samplesPerFrame == 1920)
+        var streamed = [Float]()
+        var firstAudio: (frames: Int, samples: Int)?
+        while let frame = generator.step() {
+            let samples = try decoder.append(frames: [frame])
+            if firstAudio == nil, samples.size > 0 {
+                firstAudio = (generator.frames.count, samples.size)
+            }
+            streamed += samples.asArray(Float.self)
+        }
+        streamed += try decoder.finish().asArray(Float.self)
+        #expect(decoder.hasReleasedState)
+
+        let frames = generator.frames
+        #expect(generator.finishReason == .endOfSpeech)
+        // Within the length `decode(frames:)` decodes in one pass.
+        #expect(frames.count > 50 && frames.count <= 300)
+        #expect(firstAudio?.frames == 4)
+        #expect(firstAudio?.samples == 4 * 1920)
+
+        let whole = try model.decode(frames: frames).asArray(Float.self)
+        #expect(streamed.count == whole.count)
+        let result = comparison(streamed, whole)
+        print("Breeze real codec, \(frames.count) frames, chunkFrames 4: max |streamed - whole| = \(result.maxDifference), SNR = \(result.snr) dB, bit-identical: \(streamed == whole)")
+        #expect(result.maxDifference < BreezeStreamingDecodeTests.tolerance)
+
+        // Single frames, larger chunks, and two streams of the real codec interleaved.
+        let soloSingle = try streamDecode(model, frames, chunkFrames: 1, cadence: 1)
+        let single = comparison(soloSingle, whole)
+        print("Breeze real codec, \(frames.count) frames, chunkFrames 1: max |streamed - whole| = \(single.maxDifference), SNR = \(single.snr) dB")
+        #expect(single.maxDifference < BreezeStreamingDecodeTests.tolerance)
+        let soloChunked = try streamDecode(model, frames, chunkFrames: 25, cadence: 1)
+        let chunked = comparison(soloChunked, whole)
+        print("Breeze real codec, \(frames.count) frames, chunkFrames 25: max |streamed - whole| = \(chunked.maxDifference), SNR = \(chunked.snr) dB")
+        #expect(chunked.maxDifference < BreezeStreamingDecodeTests.tolerance)
+        let reversed = Array(frames.reversed())
+        let soloReversed = try streamDecode(model, reversed, chunkFrames: 4, cadence: 1)
+        let forward = try model.makeStreamingDecoder()
+        let backward = try model.makeStreamingDecoder()
+        var forwardSamples = [Float]()
+        var backwardSamples = [Float]()
+        for index in frames.indices {
+            forwardSamples += try forward.append(frames: [frames[index]]).asArray(Float.self)
+            backwardSamples += try backward.append(frames: [reversed[index]]).asArray(Float.self)
+        }
+        forwardSamples += try forward.finish().asArray(Float.self)
+        backwardSamples += try backward.finish().asArray(Float.self)
+        #expect(forwardSamples == streamed)
+        #expect(backwardSamples == soloReversed)
+
+        if let directory = ProcessInfo.processInfo.environment["BREEZE_STREAMING_SAMPLES_DIR"] {
+            let url = URL(fileURLWithPath: directory, isDirectory: true)
+            try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+            try saveAudioArray(MLXArray(streamed), sampleRate: Double(model.sampleRate),
+                               to: url.appendingPathComponent("clone-seed42-streamed-chunk4.wav"))
+            try saveAudioArray(MLXArray(soloChunked), sampleRate: Double(model.sampleRate),
+                               to: url.appendingPathComponent("clone-seed42-streamed-chunk25.wav"))
+            try saveAudioArray(MLXArray(whole), sampleRate: Double(model.sampleRate),
+                               to: url.appendingPathComponent("clone-seed42-whole.wav"))
+        }
+    }
+
+    @Test func generateStreamWithAnIntervalYieldsChunksOfTheDecodedAudio() async throws {
+        let model = try await breezeRealModel.value
+        let settings = parameters(model, seed: 5, maxFrames: 12)
+        var chunks = [[Float]]()
+        var sawInfo = false
+        var audioAfterInfo = false
+        for try await event in model.generateStream(
+            text: Self.text,
+            voice: nil,
+            refAudio: nil,
+            refText: nil,
+            language: nil,
+            generationParameters: settings,
+            streamingInterval: 0.4
+        ) {
+            switch event {
+            case .audio(let audio):
+                chunks.append(audio.asArray(Float.self))
+                audioAfterInfo = audioAfterInfo || sawInfo
+            case .info: sawInfo = true
+            default: break
+            }
+        }
+        // 0.4 s is five frames: two chunks while generating, then the rest,
+        // all before the info event.
+        #expect(sawInfo)
+        #expect(!audioAfterInfo)
+        #expect(chunks.map(\.count) == [5 * 1920, 5 * 1920, 2 * 1920])
+
+        let generator = try model.makeGenerator(text: Self.text, parameters: settings)
+        let whole = try model.decode(frames: runToEnd(generator)).asArray(Float.self)
+        let streamed = chunks.flatMap { $0 }
+        #expect(streamed.count == whole.count)
+        #expect(comparison(streamed, whole).maxDifference < BreezeStreamingDecodeTests.tolerance)
+    }
+
+    /// Wall time per second of audio for generating and then decoding the
+    /// whole utterance, against stepping while stream-decoding, on the same
+    /// text and seed. Slow; runs only with `BREEZE_BENCHMARK` set. Use a
+    /// release build.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["BREEZE_BENCHMARK"] != nil
+                   && BreezeTTSRealModelTests.referenceAudioPath != nil))
+    func benchmarkStreamingDecode() async throws {
+        let model = try await breezeRealModel.value
+        let reference = try loadAudioArray(
+            from: URL(fileURLWithPath: try #require(Self.referenceAudioPath)),
+            sampleRate: model.sampleRate
+        ).1
+        let text = ProcessInfo.processInfo.environment["BREEZE_BENCHMARK_TEXT"] ?? Self.text
+        func makeGenerator() throws -> BreezeGenerator {
+            try model.makeGenerator(
+                text: text, refAudio: reference, refText: Self.referenceText,
+                parameters: parameters(model, seed: 42, maxFrames: 750)
+            )
+        }
+        func seconds(_ body: () throws -> Void) rethrows -> Double {
+            let start = Date()
+            try body()
+            return Date().timeIntervalSince(start)
+        }
+        var frames = [[Int32]]()
+        _ = try seconds { frames = runToEnd(try makeGenerator()) } // warm up
+        let audioSeconds = Double(frames.count) * 1920 / Double(model.sampleRate)
+        print("Breeze benchmark: \(frames.count) frames, \(audioSeconds) s of audio")
+
+        let rounds = Int(ProcessInfo.processInfo.environment["BREEZE_BENCHMARK_ROUNDS"] ?? "") ?? 3
+        for round in 0..<rounds {
+            let whole = try seconds {
+                let generator = try makeGenerator()
+                eval(try model.decode(frames: runToEnd(generator)))
+            }
+            print("Breeze benchmark round \(round): generate + whole decode: \(whole / audioSeconds) s per audio second")
+            for chunkFrames in [1, 2, 4, 25] {
+                let streamed = try seconds {
+                    let generator = try makeGenerator()
+                    let decoder = try model.makeStreamingDecoder(chunkFrames: chunkFrames)
+                    while let frame = generator.step() {
+                        _ = try decoder.append(frames: [frame])
+                    }
+                    _ = try decoder.finish()
+                }
+                print("Breeze benchmark round \(round): step + streaming decode, chunkFrames \(chunkFrames): \(streamed / audioSeconds) s per audio second")
+            }
+            let generateOnly = try seconds { _ = runToEnd(try makeGenerator()) }
+            let decodeOnly = try seconds { eval(try model.decode(frames: frames)) }
+            print("Breeze benchmark round \(round): generate only \(generateOnly / audioSeconds), whole decode only \(decodeOnly / audioSeconds) s per audio second")
+            for chunkFrames in [1, 2, 4, 25] {
+                let streamOnly = try seconds { _ = try streamDecode(model, frames, chunkFrames: chunkFrames, cadence: 1) }
+                print("Breeze benchmark round \(round): streaming decode only, chunkFrames \(chunkFrames): \(streamOnly / audioSeconds) s per audio second")
+            }
+        }
+
+        // Past 300 frames, decode(frames:) restarts with 25 frames of context.
+        let whole = try model.decode(frames: frames).asArray(Float.self)
+        let streamed = try streamDecode(model, frames, chunkFrames: 1, cadence: 1)
+        let split = min(300 * 1920, whole.count)
+        let head = comparison(Array(streamed[..<split]), Array(whole[..<split]))
+        print("Breeze benchmark: first \(split / 1920) frames: max diff \(head.maxDifference), SNR \(head.snr) dB")
+        if whole.count > split {
+            let tail = comparison(Array(streamed[split...]), Array(whole[split...]))
+            print("Breeze benchmark: frames after 300: max diff \(tail.maxDifference), SNR \(tail.snr) dB")
+            if let directory = ProcessInfo.processInfo.environment["BREEZE_STREAMING_SAMPLES_DIR"] {
+                let url = URL(fileURLWithPath: directory, isDirectory: true)
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                try saveAudioArray(MLXArray(streamed), sampleRate: Double(model.sampleRate),
+                                   to: url.appendingPathComponent("long-clone-seed42-streamed-chunk1.wav"))
+                try saveAudioArray(MLXArray(whole), sampleRate: Double(model.sampleRate),
+                                   to: url.appendingPathComponent("long-clone-seed42-whole.wav"))
+            }
+        }
     }
 }
 
