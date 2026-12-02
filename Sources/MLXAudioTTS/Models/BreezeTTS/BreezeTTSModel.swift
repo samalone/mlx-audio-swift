@@ -152,8 +152,8 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
 
     /// Streams audio in chunks of `streamingInterval` seconds, as the Python
     /// reference does with `stream=True`: a ``BreezeStreamingDecoder`` decodes
-    /// each chunk as soon as its frames are generated, and an audio event
-    /// after the info event holds the rest, if any. Concatenated,
+    /// each chunk as soon as its frames are generated, and a last audio event
+    /// holds the rest, if any. The info event comes after all the audio. Concatenated,
     /// the audio events match ``decode(frames:)`` up to floating-point
     /// rounding for up to 300 frames; see ``BreezeStreamingDecoder``.
     ///
@@ -177,11 +177,14 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
                     return
                 }
                 do {
-                    guard streamingInterval > 0, streamingInterval.isFinite else {
-                        throw AudioGenerationError.invalidInput("streamingInterval must be positive")
-                    }
                     let samplesPerFrame = try streamingSamplesPerFrame()
-                    let chunkFrames = max(1, Int(streamingInterval * Double(sampleRate) / Double(samplesPerFrame)))
+                    let intervalFrames = streamingInterval * Double(sampleRate) / Double(samplesPerFrame)
+                    // Rejects NaN, infinities, and values too large to convert to Int.
+                    guard streamingInterval.isFinite, streamingInterval > 0,
+                          intervalFrames < Double(Int.max) else {
+                        throw AudioGenerationError.invalidInput("streamingInterval must be positive and finite")
+                    }
+                    let chunkFrames = max(1, Int(intervalFrames))
                     let result = try generateAudio(
                         text: text,
                         instruction: voice,
@@ -193,10 +196,12 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
                         onToken: { continuation.yield(.token($0)) },
                         onAudioChunk: { continuation.yield(.audio($0)) }
                     )
-                    continuation.yield(.info(result.info))
+                    // The rest of the audio comes before the info event, so a
+                    // consumer that stops at the info event has all of it.
                     if result.audio.size > 0 {
                         continuation.yield(.audio(result.audio))
                     }
+                    continuation.yield(.info(result.info))
                     continuation.finish()
                 } catch {
                     continuation.finish(throwing: error)

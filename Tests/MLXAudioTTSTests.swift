@@ -2868,15 +2868,16 @@ struct BreezeStreamingDecodeTests {
         }
     }
 
-    @Test func interleavedStreamsMatchSoloStreams() throws {
+    @Test(arguments: [1, 4, 7])
+    func interleavedStreamsMatchSoloStreams(chunkFrames: Int) throws {
         let model = try makeTinyBreezeModelWithCodec()
         let firstFrames = randomBreezeFrames(23, key: 4)
         let secondFrames = randomBreezeFrames(17, key: 5)
-        let soloFirst = try streamDecode(model, firstFrames, chunkFrames: 2, cadence: 1)
-        let soloSecond = try streamDecode(model, secondFrames, chunkFrames: 2, cadence: 1)
+        let soloFirst = try streamDecode(model, firstFrames, chunkFrames: chunkFrames, cadence: 1)
+        let soloSecond = try streamDecode(model, secondFrames, chunkFrames: chunkFrames, cadence: 1)
 
-        let first = try model.makeStreamingDecoder(chunkFrames: 2)
-        let second = try model.makeStreamingDecoder(chunkFrames: 2)
+        let first = try model.makeStreamingDecoder(chunkFrames: chunkFrames)
+        let second = try model.makeStreamingDecoder(chunkFrames: chunkFrames)
         var firstSamples = [Float]()
         var secondSamples = [Float]()
         for index in 0..<max(firstFrames.count, secondFrames.count) {
@@ -2893,6 +2894,23 @@ struct BreezeStreamingDecodeTests {
         #expect(secondSamples == soloSecond)
         #expect(soloFirst.count == 23 * 24)
         #expect(soloSecond.count == 17 * 24)
+    }
+
+    @Test func wholeDecodesBetweenAppendsLeaveAStreamUnchanged() throws {
+        let model = try makeTinyBreezeModelWithCodec()
+        let frames = randomBreezeFrames(23, key: 10)
+        let other = randomBreezeFrames(11, key: 11)
+        let solo = try streamDecode(model, frames, chunkFrames: 3, cadence: 1)
+        let soloWhole = try model.decode(frames: other).asArray(Float.self)
+
+        let decoder = try model.makeStreamingDecoder(chunkFrames: 3)
+        var samples = [Float]()
+        for frame in frames {
+            samples += try decoder.append(frames: [frame]).asArray(Float.self)
+            #expect(try model.decode(frames: other).asArray(Float.self) == soloWhole)
+        }
+        samples += try decoder.finish().asArray(Float.self)
+        #expect(samples == solo)
     }
 
     @Test func streamedOutputMatchesWholeDecodeWithinTolerance() throws {
@@ -2949,8 +2967,33 @@ struct BreezeStreamingDecodeTests {
         #expect(throws: AudioGenerationError.self) { _ = try model.makeStreamingDecoder(chunkFrames: 0) }
         let decoder = try model.makeStreamingDecoder()
         #expect(throws: AudioGenerationError.self) { _ = try decoder.append(frames: [[1, 2, 3]]) }
+        // Codes outside 0..<16, the tiny codec's codebook size, in any codebook.
+        for bad: [Int32] in [[-1, 0, 0, 0], [0, 0, 16, 0], [0, 0, 0, Int32.max]] {
+            #expect(throws: AudioGenerationError.self) {
+                _ = try decoder.append(frames: [[1, 2, 3, 4], bad])
+            }
+        }
         #expect(decoder.appendedFrameCount == 0)
+        // A rejected call keeps none of its frames.
+        #expect(try decoder.append(frames: randomBreezeFrames(4, key: 12)).size == 4 * 24)
         #expect(throws: AudioGenerationError.self) { _ = try makeTinyBreezeModel().makeStreamingDecoder() }
+    }
+
+    @Test func generateStreamRejectsIntervalsThatAreNotPositiveAndFinite() async throws {
+        // A finite interval too large to convert to a frame count used to trap.
+        let model = try makeTinyBreezeModelWithCodec()
+        for interval in [0, -1, .nan, .infinity, 1e300] as [Double] {
+            do {
+                for try await _ in model.generateStream(
+                    text: "Hello", voice: nil, refAudio: nil, refText: nil, language: nil,
+                    generationParameters: model.defaultGenerationParameters,
+                    streamingInterval: interval
+                ) {}
+                Issue.record("streamingInterval \(interval) should be rejected")
+            } catch AudioGenerationError.invalidInput(let message) {
+                #expect(message.contains("streamingInterval"))
+            }
+        }
     }
 }
 
@@ -3167,6 +3210,7 @@ struct BreezeTTSRealModelTests {
         let settings = parameters(model, seed: 5, maxFrames: 12)
         var chunks = [[Float]]()
         var sawInfo = false
+        var audioAfterInfo = false
         for try await event in model.generateStream(
             text: Self.text,
             voice: nil,
@@ -3177,13 +3221,17 @@ struct BreezeTTSRealModelTests {
             streamingInterval: 0.4
         ) {
             switch event {
-            case .audio(let audio): chunks.append(audio.asArray(Float.self))
+            case .audio(let audio):
+                chunks.append(audio.asArray(Float.self))
+                audioAfterInfo = audioAfterInfo || sawInfo
             case .info: sawInfo = true
             default: break
             }
         }
-        // 0.4 s is five frames: two chunks while generating, then the rest.
+        // 0.4 s is five frames: two chunks while generating, then the rest,
+        // all before the info event.
         #expect(sawInfo)
+        #expect(!audioAfterInfo)
         #expect(chunks.map(\.count) == [5 * 1920, 5 * 1920, 2 * 1920])
 
         let generator = try model.makeGenerator(text: Self.text, parameters: settings)

@@ -49,7 +49,7 @@ Set `model.cfgScale` to change the guidance scale (default 4). A scale of 1 turn
 
 ## Output and streaming
 
-Breeze returns mono audio at 24 kHz. `generateStream` reports token and timing events while it generates, then yields the decoded waveform as one audio event. `generateStream(..., streamingInterval:)`, which `generateSamplesStream` uses, instead yields an audio event for every `streamingInterval` seconds of audio as soon as it is generated, like the Python reference's `stream=True`; an audio event after the info event holds the rest, if any. See [Streaming decode](#streaming-decode).
+Breeze returns mono audio at 24 kHz. `generateStream` reports token and timing events while it generates, then yields the decoded waveform as one audio event. `generateStream(..., streamingInterval:)`, which `generateSamplesStream` uses, instead yields an audio event for every `streamingInterval` seconds of audio as soon as it is generated, like the Python reference's `stream=True`; a last audio event holds the rest, if any, and the info event comes after all the audio. See [Streaming decode](#streaming-decode).
 
 ## Step-wise generation
 
@@ -87,7 +87,9 @@ let tail = try decoder.finish()
 
 The codec decoder is causal, so the streaming decoder carries each layer's left context from one call to the next and decodes only the new frames. It decodes in fixed groups of `chunkFrames` frames (default 4; each frame is 1,920 samples, 80 ms): `append` returns the samples of every complete group, and `finish` decodes the rest and releases the decoder's state. The output for a frame list does not depend on how the frames are split across `append` calls. Smaller groups give audio sooner and cost more: in a release build on an M1 Max, decoding in groups of 1, 4 and 25 frames took about 4, 2 and 1 times as long as decoding the whole utterance at once, which is itself about 6% of generation time.
 
-Each streaming decoder owns its state, so several can share one model and be used in any interleaving. The streamed audio matches `decode(frames:)` up to floating-point rounding, not bit for bit, for up to 300 frames (24 seconds). Past 300 frames `decode(frames:)` restarts the codec with 25 frames of left context, so the two differ there; the streamed audio keeps the codec's full context.
+Each streaming decoder owns its state, so several can share one model and be used in any interleaving. The streamed audio matches `decode(frames:)` up to floating-point rounding, not bit for bit, for up to 300 frames (24 seconds). Past 300 frames `decode(frames:)` restarts the codec every 300 frames with 25 frames of left context, a memory bound inherited from upstream, so the two differ there. Streaming keeps the codec's full causal context with bounded memory (the codec's attention window is 72 frames), so for long utterances the streamed audio is the reference output.
+
+`append` throws unless every frame has one code per codebook, each in `0 ..< 2048` (the codec's codebook size). Frames from a generator always are.
 
 ## License
 
