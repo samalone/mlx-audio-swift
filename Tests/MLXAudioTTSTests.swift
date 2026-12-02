@@ -2254,6 +2254,40 @@ struct KittenTTSTests {
     }
 }
 
+/// A randomly initialized Breeze model small enough for unit tests. It has no
+/// text or audio tokenizer, so it can only be driven from prompt embeddings.
+private func makeTinyBreezeModel() throws -> BreezeTTSModel {
+    let json = """
+    {
+      "model_type": "breeze",
+      "audio_num_codebooks": 4,
+      "audio_vocab_size": 19,
+      "audio_embed_size": 8,
+      "text_vocab_size": 32,
+      "codec_config": {"sampling_rate": 24000, "codebook_size": 16},
+      "backbone_config": {
+        "hidden_size": 8, "intermediate_size": 16, "num_hidden_layers": 2,
+        "num_attention_heads": 2, "num_key_value_heads": 1, "head_dim": 4,
+        "vocab_size": 32, "max_position_embeddings": 128
+      },
+      "depth_decoder_config": {
+        "vocab_size": 19, "num_codebooks": 4, "audio_embed_size": 8,
+        "backbone_hidden_size": 8, "hidden_size": 8, "num_hidden_layers": 1,
+        "intermediate_size": 16, "num_attention_heads": 2, "num_key_value_heads": 1,
+        "head_dim": 4
+      },
+      "text_encoder_config": {
+        "vocab_size": 32, "hidden_size": 8, "intermediate_size": 16,
+        "num_hidden_layers": 1, "num_attention_heads": 2, "num_key_value_heads": 1,
+        "head_dim": 4, "eoi_token_index": 31, "sliding_window": 4,
+        "layer_types": ["full_attention"]
+      }
+    }
+    """
+    let config = try JSONDecoder().decode(BreezeTTSConfig.self, from: Data(json.utf8))
+    return BreezeTTSModel(config: config)
+}
+
 @Suite("BreezeTTS")
 struct BreezeTTSTests {
     @Test func configKeepsWrapperAudioValuesSeparateFromBackboneValues() throws {
@@ -2470,6 +2504,33 @@ struct BreezeTTSTests {
             BreezeTTSModel.promptText(text: "Hello", instruction: "Warm and calm")
                 == "[S0]<ins_bos>Warm and calm<ins_eos>Hello"
         )
+    }
+
+    @Test func guidanceNeedsAnInstructionAndANonUnitScale() {
+        #expect(BreezeTTSModel.usesGuidance(instruction: "Warm and calm", cfgScale: 4))
+        #expect(BreezeTTSModel.usesGuidance(instruction: "Warm and calm", cfgScale: 2.5))
+        #expect(!BreezeTTSModel.usesGuidance(instruction: "Warm and calm", cfgScale: 1))
+        #expect(!BreezeTTSModel.usesGuidance(instruction: nil, cfgScale: 4))
+        #expect(!BreezeTTSModel.usesGuidance(instruction: "", cfgScale: 4))
+    }
+
+    @Test func cfgScaleDefaultsToFourAndRejectsNonFiniteValues() async throws {
+        let model = try makeTinyBreezeModel()
+        #expect(model.cfgScale == 4)
+        model.cfgScale = .nan
+        do {
+            _ = try await model.generate(
+                text: "Hello",
+                voice: "Warm",
+                refAudio: nil,
+                refText: nil,
+                language: nil,
+                generationParameters: model.defaultGenerationParameters
+            )
+            Issue.record("A non-finite cfgScale should be rejected")
+        } catch AudioGenerationError.invalidInput(let message) {
+            #expect(message.contains("cfgScale"))
+        }
     }
 
     @Test func sanitizeSeparatesMainModelFromCodecWeights() {

@@ -19,6 +19,14 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
 
     public var sampleRate: Int { config.sampleRate }
 
+    /// Classifier-free guidance scale, applied only when an instruction
+    /// (`voice`) is given. `1` disables guidance and skips the unconditional
+    /// pass. Must be finite.
+    ///
+    /// The default of 4 is the scale this port has always used. The Python
+    /// reference defaults to no guidance (`cfg_scale=None`).
+    public var cfgScale: Float = 4
+
     public var defaultGenerationParameters: GenerateParameters {
         GenerateParameters(
             maxTokens: 750,
@@ -55,6 +63,13 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
             return "[S0]\(text)"
         }
         return "[S0]<ins_bos>\(instruction)<ins_eos>\(text)"
+    }
+
+    /// Whether generation runs the unconditional pass for classifier-free
+    /// guidance, matching the Python reference's
+    /// `bool(instruct) and cfg_scale not in (None, 1.0)`.
+    static func usesGuidance(instruction: String?, cfgScale: Float) -> Bool {
+        instruction?.isEmpty == false && cfgScale != 1
     }
 
     static func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
@@ -137,6 +152,10 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         parameters: GenerateParameters,
         onToken: ((Int) -> Void)? = nil
     ) throws -> GenerationResult {
+        let cfgScale = self.cfgScale
+        guard cfgScale.isFinite else {
+            throw AudioGenerationError.invalidInput("cfgScale must be finite")
+        }
         guard tokenizer != nil else {
             throw AudioGenerationError.modelNotInitialized("Breeze text tokenizer is not loaded")
         }
@@ -158,7 +177,7 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
             refAudio: refAudio,
             refText: refText
         )
-        let usesGuidance = instruction?.isEmpty == false
+        let usesGuidance = Self.usesGuidance(instruction: instruction, cfgScale: cfgScale)
         let unconditionalPrompt = usesGuidance
             ? try promptEmbeddings(text: text, instruction: nil, refAudio: refAudio, refText: refText)
             : nil
@@ -192,7 +211,7 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
             var logits = lmHead(conditionalHidden)
             if let unconditionalHidden {
                 let unconditioned = lmHead(unconditionalHidden)
-                logits = unconditioned + 4 * (logits - unconditioned)
+                logits = unconditioned + cfgScale * (logits - unconditioned)
             }
             logits = applyRepetitionPenalty(
                 logits,
@@ -208,6 +227,7 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
                 first: first,
                 conditionalHidden: conditionalHidden,
                 unconditionalHidden: unconditionalHidden,
+                cfgScale: cfgScale,
                 sampler: sampler
             )
             frames.append(frame)
@@ -321,6 +341,7 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         first: Int,
         conditionalHidden: MLXArray,
         unconditionalHidden: MLXArray?,
+        cfgScale: Float,
         sampler: TopPSampler?
     ) -> [Int32] {
         let conditionalCache = depthDecoder.model.makeCache()
@@ -345,7 +366,7 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
                     headIndex: headIndex,
                     tokenID: token
                 )
-                logits = unconditioned + 4 * (logits - unconditioned)
+                logits = unconditioned + cfgScale * (logits - unconditioned)
             }
             logits = maskReservedTokens(logits, allowsEOS: false)
             let next = sampler?.sample(logits: logits) ?? argMax(logits, axis: -1)

@@ -45,6 +45,8 @@ let cloned = try await model.generate(
 
 You can also set `voice` while cloning to direct the cloned voice. The model uses classifier-free guidance for voice design and directed cloning.
 
+Set `model.cfgScale` to change the guidance scale (default 4). A scale of 1 turns guidance off: the model then skips the unconditional backbone and depth-decoder passes it otherwise runs alongside the conditional ones.
+
 ## Output and streaming
 
 Breeze returns mono audio at 24 kHz. `generateStream` reports token and timing events while it generates, then yields the decoded waveform as one audio event. The public API can add codec chunk streaming later without changing model loading or prompt controls.
