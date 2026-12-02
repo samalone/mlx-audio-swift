@@ -2308,20 +2308,34 @@ private func makeTinyBreezeModelWithoutEarlyEOS() throws -> BreezeTTSModel {
     return model
 }
 
+/// Prompt embeddings for the tiny model, standing in for the tokenizers:
+/// one fixed prompt with the instruction and another without it.
+private func tinyPrompt(_ instruction: String?, key: UInt64) -> MLXArray {
+    instruction == nil
+        ? MLXRandom.normal([1, 4, 8], key: MLXRandom.key(key + 100))
+        : MLXRandom.normal([1, 5, 8], key: MLXRandom.key(key))
+}
+
+/// Makes a generator through `makeGenerator`, as the public API does, with
+/// ``tinyPrompt`` in place of the tokenizers. `cfgScale: nil` uses the
+/// model's ``BreezeTTSModel/cfgScale``.
 private func makeTinyGenerator(
     _ model: BreezeTTSModel,
     promptKey: UInt64,
-    guided: Bool,
+    instruction: String?,
+    cfgScale: Float? = nil,
     seed: UInt64,
-    maxFrames: Int
-) -> BreezeGenerator {
-    BreezeGenerator(
-        model: model,
-        conditionalPrompt: MLXRandom.normal([1, 5, 8], key: MLXRandom.key(promptKey)),
-        unconditionalPrompt: guided ? MLXRandom.normal([1, 4, 8], key: MLXRandom.key(promptKey + 100)) : nil,
-        parameters: GenerateParameters(maxTokens: maxFrames, temperature: 0.9, topP: 1, topK: 50, seed: seed),
-        cfgScale: 4
-    )
+    maxFrames: Int,
+    temperature: Float = 0.9,
+    topK: Int = 50
+) throws -> BreezeGenerator {
+    try model.makeGenerator(
+        instruction: instruction,
+        parameters: GenerateParameters(
+            maxTokens: maxFrames, temperature: temperature, topP: 1, topK: topK, seed: seed
+        ),
+        cfgScale: cfgScale
+    ) { tinyPrompt($0, key: promptKey) }
 }
 
 private func runToEnd(_ generator: BreezeGenerator) -> [[Int32]] {
@@ -2555,30 +2569,32 @@ struct BreezeTTSTests {
         #expect(!BreezeTTSModel.usesGuidance(instruction: "", cfgScale: 4))
     }
 
-    @Test func cfgScaleDefaultsToFourAndRejectsNonFiniteValues() async throws {
+    @Test func cfgScaleDefaultsToFourAndRejectsNonFiniteValues() throws {
         let model = try makeTinyBreezeModel()
         #expect(model.cfgScale == 4)
-        model.cfgScale = .nan
-        do {
-            _ = try await model.generate(
-                text: "Hello",
-                voice: "Warm",
-                refAudio: nil,
-                refText: nil,
-                language: nil,
-                generationParameters: model.defaultGenerationParameters
-            )
-            Issue.record("A non-finite cfgScale should be rejected")
-        } catch AudioGenerationError.invalidInput(let message) {
-            #expect(message.contains("cfgScale"))
+        func expectRejected(_ cfgScale: Float?) {
+            do {
+                _ = try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", cfgScale: cfgScale, seed: 1, maxFrames: 1)
+                Issue.record("A non-finite cfgScale should be rejected")
+            } catch AudioGenerationError.invalidInput(let message) {
+                #expect(message.contains("cfgScale"))
+            } catch {
+                Issue.record("Unexpected error \(error)")
+            }
         }
+        expectRejected(.nan)
+        expectRejected(.infinity)
+        model.cfgScale = .nan
+        expectRejected(nil)
     }
 
     @Test func generatorStepsOneFrameAtATimeUpToItsLimit() throws {
         let model = try makeTinyBreezeModelWithoutEarlyEOS()
-        let generator = makeTinyGenerator(model, promptKey: 1, guided: false, seed: 7, maxFrames: 3)
+        let generator = try makeTinyGenerator(model, promptKey: 1, instruction: nil, seed: 7, maxFrames: 3)
         for count in 1...3 {
             #expect(!generator.isFinished)
+            #expect(generator.finishReason == nil)
+            #expect(!generator.hasReleasedState)
             let frame = try #require(generator.step())
             #expect(frame.count == 4)
             #expect(generator.frames.count == count)
@@ -2587,19 +2603,108 @@ struct BreezeTTSTests {
             #expect(frame.allSatisfy { $0 >= 0 && $0 < 16 })
         }
         #expect(generator.isFinished)
+        #expect(generator.finishReason == .maxFrames)
+        #expect(generator.hasReleasedState)
         #expect(generator.step() == nil)
         #expect(generator.frames.count == 3)
+        #expect(generator.finishReason == .maxFrames)
+    }
+
+    @Test func generatorReportsEndOfSpeechAndReleasesItsState() throws {
+        let model = try makeTinyBreezeModel()
+        // A zero final norm makes every first-codebook logit zero, so with
+        // top-k off each step samples end-of-speech with probability 1/17
+        // (16 codec tokens plus end-of-speech). (Top-k would be capped at the
+        // 16 codec tokens and, on this tie, could drop end-of-speech.) With a
+        // fixed seed the outcome is fixed; this one ends before the limit.
+        try model.update(parameters: ModuleParameters.unflattened([
+            ("backbone_model.norm.weight", MLXArray.zeros([8]))
+        ]))
+        let generator = try makeTinyGenerator(
+            model, promptKey: 1, instruction: nil, seed: 1, maxFrames: 500, topK: 0
+        )
+        let frames = runToEnd(generator)
+        #expect(frames.count < 500)
+        #expect(generator.finishReason == .endOfSpeech)
+        #expect(generator.hasReleasedState)
+        #expect(generator.step() == nil)
+        #expect(generator.frames == frames)
+        #expect(generator.finishReason == .endOfSpeech)
+    }
+
+    @Test func guidanceScaleChangesFramesAndScaleOneSkipsTheUnconditionalPrompt() throws {
+        let model = try makeTinyBreezeModelWithoutEarlyEOS()
+        #expect(model.cfgScale == 4)
+        func requestedPrompts(cfgScale: Float?, instruction: String?) throws -> [String?] {
+            var requested = [String?]()
+            _ = try model.makeGenerator(
+                instruction: instruction,
+                parameters: GenerateParameters(maxTokens: 1, temperature: 0.9, seed: 1),
+                cfgScale: cfgScale
+            ) {
+                requested.append($0)
+                return tinyPrompt($0, key: 1)
+            }
+            return requested
+        }
+        #expect(try requestedPrompts(cfgScale: nil, instruction: "Warm") == ["Warm", nil])
+        #expect(try requestedPrompts(cfgScale: 2, instruction: "Warm") == ["Warm", nil])
+        #expect(try requestedPrompts(cfgScale: 1, instruction: "Warm") == ["Warm"])
+        #expect(try requestedPrompts(cfgScale: 4, instruction: nil) == [nil])
+
+        // The model's default stays 4; only the argument differs.
+        let guided = runToEnd(try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", cfgScale: 4, seed: 3, maxFrames: 10))
+        let unguided = runToEnd(try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", cfgScale: 1, seed: 3, maxFrames: 10))
+        #expect(guided.count == 10)
+        #expect(unguided.count == 10)
+        #expect(guided != unguided)
+    }
+
+    @Test func generatorsKeepTheScaleTheyWereMadeWith() throws {
+        let model = try makeTinyBreezeModelWithoutEarlyEOS()
+        // Each generator takes the model's scale when it is made and is
+        // stepped while the model's scale is still that value.
+        model.cfgScale = 4
+        let soloFour = runToEnd(try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", seed: 1, maxFrames: 10))
+        model.cfgScale = 2
+        let soloTwo = runToEnd(try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", seed: 1, maxFrames: 10))
+        #expect(soloFour != soloTwo)
+
+        // Now the model's scale changes after both are made, before stepping.
+        model.cfgScale = 4
+        let four = try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", seed: 1, maxFrames: 10)
+        model.cfgScale = 2
+        let two = try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", seed: 1, maxFrames: 10)
+        model.cfgScale = 7
+        while !four.isFinished || !two.isFinished {
+            four.step()
+            two.step()
+        }
+        #expect(four.frames == soloFour)
+        #expect(two.frames == soloTwo)
+    }
+
+    @Test func framesDependOnEarlierFrames() throws {
+        // With greedy sampling, a step depends only on the backbone state. If
+        // a generator did not feed each frame back into the backbone, that
+        // state would never change and every frame would repeat the first.
+        let model = try makeTinyBreezeModelWithoutEarlyEOS()
+        let frames = runToEnd(try makeTinyGenerator(
+            model, promptKey: 1, instruction: nil, seed: 1, maxFrames: 12, temperature: 0
+        ))
+        #expect(frames.count == 12)
+        #expect(Set(frames).count > 1)
     }
 
     @Test func seededGeneratorsSteppedAlternatelyMatchSoloRuns() throws {
         let model = try makeTinyBreezeModelWithoutEarlyEOS()
-        let soloGuided = runToEnd(makeTinyGenerator(model, promptKey: 1, guided: true, seed: 1, maxFrames: 12))
-        let soloPlain = runToEnd(makeTinyGenerator(model, promptKey: 2, guided: false, seed: 2, maxFrames: 9))
+        let soloGuided = runToEnd(try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", seed: 1, maxFrames: 12))
+        let soloPlain = runToEnd(try makeTinyGenerator(model, promptKey: 2, instruction: nil, seed: 2, maxFrames: 9))
         #expect(soloGuided.count == 12)
         #expect(soloPlain.count == 9)
 
-        let guided = makeTinyGenerator(model, promptKey: 1, guided: true, seed: 1, maxFrames: 12)
-        let plain = makeTinyGenerator(model, promptKey: 2, guided: false, seed: 2, maxFrames: 9)
+        let guided = try makeTinyGenerator(model, promptKey: 1, instruction: "Warm", seed: 1, maxFrames: 12)
+        let plain = try makeTinyGenerator(model, promptKey: 2, instruction: nil, seed: 2, maxFrames: 9)
         while !guided.isFinished || !plain.isFinished {
             guided.step()
             plain.step()
@@ -2612,9 +2717,9 @@ struct BreezeTTSTests {
         // Guards the interleaving test against a model that samples
         // deterministically, which would pass it trivially.
         let model = try makeTinyBreezeModelWithoutEarlyEOS()
-        let first = runToEnd(makeTinyGenerator(model, promptKey: 1, guided: false, seed: 1, maxFrames: 8))
-        let again = runToEnd(makeTinyGenerator(model, promptKey: 1, guided: false, seed: 1, maxFrames: 8))
-        let other = runToEnd(makeTinyGenerator(model, promptKey: 1, guided: false, seed: 2, maxFrames: 8))
+        let first = runToEnd(try makeTinyGenerator(model, promptKey: 1, instruction: nil, seed: 1, maxFrames: 8))
+        let again = runToEnd(try makeTinyGenerator(model, promptKey: 1, instruction: nil, seed: 1, maxFrames: 8))
+        let other = runToEnd(try makeTinyGenerator(model, promptKey: 1, instruction: nil, seed: 2, maxFrames: 8))
         #expect(first == again)
         #expect(first != other)
     }

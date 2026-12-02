@@ -18,6 +18,15 @@ import Foundation
 ///
 /// A generator is not thread-safe: step it from one task at a time.
 public final class BreezeGenerator {
+    /// Why a generator stopped.
+    public enum FinishReason: Sendable, Equatable {
+        /// The model ended the speech.
+        case endOfSpeech
+        /// The generator produced ``BreezeGenerator/maxFrames`` frames, so
+        /// the speech may be cut short.
+        case maxFrames
+    }
+
     /// Tokens per frame, one for each codebook.
     public let numCodebooks: Int
     /// The most frames this generator produces (`parameters.maxTokens`).
@@ -26,17 +35,28 @@ public final class BreezeGenerator {
     public let promptTokenCount: Int
     /// The frames generated so far, in order. Each has ``numCodebooks`` codes.
     public private(set) var frames: [[Int32]] = []
-    /// True once the model has ended the speech or ``maxFrames`` frames exist.
-    public private(set) var isFinished = false
+    /// Why generation stopped, or `nil` while it can continue.
+    public private(set) var finishReason: FinishReason?
+    /// True once ``finishReason`` is set.
+    public var isFinished: Bool { finishReason != nil }
+
+    /// What stepping needs, released when the generator finishes so that a
+    /// generator kept only for its ``frames`` does not hold its KV caches.
+    private struct State {
+        let sampler: TopPSampler?
+        let conditionalCache: [KVCache]
+        let unconditionalCache: [KVCache]?
+        var conditionalHidden: MLXArray
+        var unconditionalHidden: MLXArray?
+    }
 
     private let model: BreezeTTSModel
     private let cfgScale: Float
     private let repetitionPenalty: Float
-    private let sampler: TopPSampler?
-    private let conditionalCache: [KVCache]
-    private let unconditionalCache: [KVCache]?
-    private var conditionalHidden: MLXArray
-    private var unconditionalHidden: MLXArray?
+    private var state: State?
+
+    /// Whether the generator has released its caches and hidden states.
+    var hasReleasedState: Bool { state == nil }
 
     /// Prefills the backbone with the prompts. `unconditionalPrompt` enables
     /// classifier-free guidance at `cfgScale`.
@@ -53,7 +73,7 @@ public final class BreezeGenerator {
         self.promptTokenCount = conditionalPrompt.dim(1)
         self.cfgScale = cfgScale
         self.repetitionPenalty = parameters.repetitionPenalty ?? 1
-        self.sampler = parameters.temperature > 0
+        let sampler = parameters.temperature > 0
             ? TopPSampler(
                 temperature: parameters.temperature,
                 topP: parameters.topP,
@@ -64,33 +84,39 @@ public final class BreezeGenerator {
             : nil
 
         let backbone = model.backboneModel
-        conditionalCache = backbone.makeCache()
-        conditionalHidden = backbone(inputEmbeddings: conditionalPrompt, cache: conditionalCache)[0..., -1, 0...]
-        if let unconditionalPrompt {
-            let cache = backbone.makeCache()
-            unconditionalCache = cache
-            unconditionalHidden = backbone(inputEmbeddings: unconditionalPrompt, cache: cache)[0..., -1, 0...]
-        } else {
-            unconditionalCache = nil
-            unconditionalHidden = nil
+        let conditionalCache = backbone.makeCache()
+        let conditionalHidden = backbone(inputEmbeddings: conditionalPrompt, cache: conditionalCache)[0..., -1, 0...]
+        let unconditionalCache = unconditionalPrompt.map { _ in backbone.makeCache() }
+        var unconditionalHidden: MLXArray?
+        if let unconditionalPrompt, let unconditionalCache {
+            unconditionalHidden = backbone(inputEmbeddings: unconditionalPrompt, cache: unconditionalCache)[0..., -1, 0...]
         }
         eval(conditionalHidden)
         if let unconditionalHidden { eval(unconditionalHidden) }
+        state = State(
+            sampler: sampler,
+            conditionalCache: conditionalCache,
+            unconditionalCache: unconditionalCache,
+            conditionalHidden: conditionalHidden,
+            unconditionalHidden: unconditionalHidden
+        )
     }
 
     /// Generates the next frame and returns its codes, or returns `nil` once
     /// the speech has ended.
     ///
     /// The model ends the speech by sampling end-of-speech in place of a
-    /// frame; that call returns `nil`. A generator also finishes after its
-    /// ``maxFrames``-th frame, which is returned, and the next call returns `nil`.
+    /// frame; that call returns `nil` and sets ``finishReason`` to
+    /// `.endOfSpeech`. A generator also finishes after its ``maxFrames``-th
+    /// frame, which is returned, with ``finishReason`` set to `.maxFrames`;
+    /// the next call returns `nil`.
     @discardableResult
     public func step() -> [Int32]? {
-        guard !isFinished else { return nil }
+        guard var state else { return nil }
         let config = model.config
 
-        var logits = model.lmHead(conditionalHidden)
-        if let unconditionalHidden {
+        var logits = model.lmHead(state.conditionalHidden)
+        if let unconditionalHidden = state.unconditionalHidden {
             let unconditioned = model.lmHead(unconditionalHidden)
             logits = unconditioned + cfgScale * (logits - unconditioned)
         }
@@ -100,34 +126,40 @@ public final class BreezeGenerator {
             penalty: repetitionPenalty
         )
         logits = model.maskReservedTokens(logits, allowsEOS: true)
-        let first = model.sample(logits, sampler: sampler)
+        let first = model.sample(logits, sampler: state.sampler)
         if first == config.audioVocabSize {
-            isFinished = true
+            finish(.endOfSpeech)
             return nil
         }
 
         let frame = model.depthTokens(
             first: first,
-            conditionalHidden: conditionalHidden,
-            unconditionalHidden: unconditionalHidden,
+            conditionalHidden: state.conditionalHidden,
+            unconditionalHidden: state.unconditionalHidden,
             cfgScale: cfgScale,
-            sampler: sampler
+            sampler: state.sampler
         )
         frames.append(frame)
         if frames.count >= maxFrames {
             // No later frame will read the backbone, so skip feeding it this one.
-            isFinished = true
+            finish(.maxFrames)
             return frame
         }
 
         let backbone = model.backboneModel
         let codebooks = MLXArray(frame).reshaped([1, 1, numCodebooks])
-        conditionalHidden = backbone(inputIDs: codebooks, cache: conditionalCache)[0..., -1, 0...]
-        if let unconditionalCache {
-            unconditionalHidden = backbone(inputIDs: codebooks, cache: unconditionalCache)[0..., -1, 0...]
+        state.conditionalHidden = backbone(inputIDs: codebooks, cache: state.conditionalCache)[0..., -1, 0...]
+        if let cache = state.unconditionalCache {
+            state.unconditionalHidden = backbone(inputIDs: codebooks, cache: cache)[0..., -1, 0...]
         }
-        eval(conditionalHidden)
-        if let unconditionalHidden { eval(unconditionalHidden) }
+        eval(state.conditionalHidden)
+        if let unconditionalHidden = state.unconditionalHidden { eval(unconditionalHidden) }
+        self.state = state
         return frame
+    }
+
+    private func finish(_ reason: FinishReason) {
+        finishReason = reason
+        state = nil
     }
 }

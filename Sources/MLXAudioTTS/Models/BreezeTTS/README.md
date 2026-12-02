@@ -68,6 +68,8 @@ while let frame = generator.step() {
 let audio = try breeze.decode(frames: generator.frames)
 ```
 
+`generator.finishReason` then says whether the model ended the speech (`.endOfSpeech`) or the generator reached `maxTokens` (`.maxFrames`). A finished generator drops its KV caches and hidden states but keeps `frames`. Without a `seed` the output is not reproducible.
+
 Each generator has its own KV caches and its own sampler, and a seeded sampler keeps its own random state, so generators stepped alternately produce the same codes as when each runs alone. `generate` and `generateStream` are built on the same generator.
 
 ## License

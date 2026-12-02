@@ -23,6 +23,12 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
     /// (`voice`) is given. `1` disables guidance and skips the unconditional
     /// pass. Must be finite.
     ///
+    /// This is the default for `generate`, `generateStream`, and
+    /// ``makeGenerator(text:instruction:refAudio:refText:parameters:cfgScale:)``
+    /// calls that pass no scale. Each call reads it once, when it is made. Code
+    /// that shares one model between concurrent generations should pass
+    /// `cfgScale` to `makeGenerator` rather than change this property.
+    ///
     /// The default of 4 is the scale this port has always used. The Python
     /// reference defaults to no guidance (`cfg_scale=None`).
     public var cfgScale: Float = 4
@@ -100,7 +106,8 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
             instruction: voice,
             refAudio: refAudio,
             refText: refText,
-            parameters: generationParameters
+            parameters: generationParameters,
+            cfgScale: cfgScale
         ).audio.materialized()
     }
 
@@ -113,6 +120,9 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         generationParameters: GenerateParameters
     ) -> AsyncThrowingStream<AudioGeneration, Error> {
         _ = language
+        // Read now, not when the task runs, so a later change to the
+        // property cannot affect this generation.
+        let cfgScale = self.cfgScale
         return AsyncThrowingStream { continuation in
             let task = Task { [weak self] in
                 guard let self else {
@@ -126,6 +136,7 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
                         refAudio: refAudio,
                         refText: refText,
                         parameters: generationParameters,
+                        cfgScale: cfgScale,
                         onToken: { continuation.yield(.token($0)) }
                     )
                     continuation.yield(.info(result.info))
@@ -150,6 +161,7 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         refAudio: MLXArray?,
         refText: String?,
         parameters: GenerateParameters,
+        cfgScale: Float,
         onToken: ((Int) -> Void)? = nil
     ) throws -> GenerationResult {
         let started = Date()
@@ -158,7 +170,8 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
             instruction: instruction,
             refAudio: refAudio,
             refText: refText,
-            parameters: parameters
+            parameters: parameters,
+            cfgScale: cfgScale
         )
         let prefillTime = Date().timeIntervalSince(started)
 
@@ -196,7 +209,11 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
     ///
     /// - Parameters:
     ///   - parameters: Sampling settings; `nil` uses ``defaultGenerationParameters``.
-    ///   - cfgScale: Guidance scale for this generation; `nil` uses ``cfgScale``.
+    ///     Those set no seed, so the sampler is seeded from fresh entropy and
+    ///     the output is not reproducible. Pass parameters with a `seed` for
+    ///     reproducible output.
+    ///   - cfgScale: Guidance scale for this generation; `nil` uses ``cfgScale``
+    ///     as it is when this method is called.
     public func makeGenerator(
         text: String,
         instruction: String? = nil,
@@ -205,11 +222,6 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         parameters: GenerateParameters? = nil,
         cfgScale: Float? = nil
     ) throws -> BreezeGenerator {
-        let parameters = parameters ?? defaultGenerationParameters
-        let cfgScale = cfgScale ?? self.cfgScale
-        guard cfgScale.isFinite else {
-            throw AudioGenerationError.invalidInput("cfgScale must be finite")
-        }
         guard tokenizer != nil else {
             throw AudioGenerationError.modelNotInitialized("Breeze text tokenizer is not loaded")
         }
@@ -219,18 +231,31 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         if refAudio != nil && (refText?.isEmpty != false) {
             throw AudioGenerationError.invalidInput("Breeze voice cloning needs a reference transcript")
         }
+        return try makeGenerator(instruction: instruction, parameters: parameters, cfgScale: cfgScale) {
+            try self.promptEmbeddings(text: text, instruction: $0, refAudio: refAudio, refText: refText)
+        }
+    }
+
+    /// The model-independent part of the public `makeGenerator`, which tests
+    /// drive without tokenizers. `prompt` embeds the prompt for an
+    /// instruction; it is called with `nil` for the unconditional prompt.
+    func makeGenerator(
+        instruction: String?,
+        parameters: GenerateParameters?,
+        cfgScale: Float?,
+        prompt: (String?) throws -> MLXArray
+    ) throws -> BreezeGenerator {
+        let parameters = parameters ?? defaultGenerationParameters
+        let cfgScale = cfgScale ?? self.cfgScale
+        guard cfgScale.isFinite else {
+            throw AudioGenerationError.invalidInput("cfgScale must be finite")
+        }
         guard (parameters.maxTokens ?? 750) > 0 else {
             throw AudioGenerationError.invalidInput("maxTokens must be positive")
         }
-
-        let conditionalPrompt = try promptEmbeddings(
-            text: text,
-            instruction: instruction,
-            refAudio: refAudio,
-            refText: refText
-        )
+        let conditionalPrompt = try prompt(instruction)
         let unconditionalPrompt = Self.usesGuidance(instruction: instruction, cfgScale: cfgScale)
-            ? try promptEmbeddings(text: text, instruction: nil, refAudio: refAudio, refText: refText)
+            ? try prompt(nil)
             : nil
         return BreezeGenerator(
             model: self,
