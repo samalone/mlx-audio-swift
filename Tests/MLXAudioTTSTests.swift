@@ -2553,6 +2553,58 @@ struct BreezeTTSTests {
         }
     }
 
+    /// The compiled steps (lark-vm9.12) give the cached steps' logits, keys
+    /// and values bit for bit, in bfloat16 as the checkpoints run, with
+    /// plain weights and with mxfp8 ones, whose query, key and value
+    /// projections the compiled steps fuse.
+    @Test(arguments: [false, true])
+    func depthDecoderCompiledStepsMatchCachedSteps(quantized: Bool) throws {
+        let config = try JSONDecoder().decode(BreezeDepthDecoderConfig.self, from: Data("""
+        {
+          "vocab_size": 16,
+          "num_codebooks": 5,
+          "audio_embed_size": 32,
+          "backbone_hidden_size": 64,
+          "hidden_size": 64,
+          "num_hidden_layers": 2,
+          "intermediate_size": 128,
+          "num_attention_heads": 2,
+          "num_key_value_heads": 1,
+          "head_dim": 32
+        }
+        """.utf8))
+        let decoder = BreezeDepthDecoder(config: config)
+        try decoder.update(parameters: ModuleParameters.unflattened([
+            ("codebooks_head.weight", MLXRandom.normal([4, 64, 16], key: MLXRandom.key(1)))
+        ]))
+        _ = decoder.apply(map: { $0.asType(.bfloat16) })
+        if quantized {
+            quantize(model: decoder.model, groupSize: 32, bits: 8, mode: .mxfp8)
+            #expect(BreezeCompiledDepthSteps.fuse([
+                decoder.model.layers[0].attention.query,
+                decoder.model.layers[0].attention.key,
+                decoder.model.layers[0].attention.value,
+            ]) != nil)
+        }
+        let hidden = MLXRandom.normal([1, 64], key: MLXRandom.key(2)).asType(.bfloat16)
+        let tokens: [Int32] = [5, 2, 7, 11]
+
+        let cache = decoder.model.makeCache()
+        decoder.startFrame(backboneHiddenState: hidden, cache: cache)
+        var state = decoder.startFrame(backboneHiddenState: hidden)
+        for head in 0..<tokens.count {
+            let cached = decoder.stepLogits(cache: cache, headIndex: head, tokenID: MLXArray([tokens[head]]))
+            let compiled = decoder.stepLogits(state: &state, tokenID: MLXArray([tokens[head]]))
+            #expect(compiled.shape == [1, 16])
+            #expect(arrayEqual(cached, compiled).item(Bool.self), "head \(head)")
+            let cachedState = cache.flatMap { $0.state }
+            #expect(cachedState.count == state.count)
+            for (cachedArray, compiledArray) in zip(cachedState, state) {
+                #expect(arrayEqual(cachedArray, compiledArray).item(Bool.self), "keys and values, head \(head)")
+            }
+        }
+    }
+
     @Test func promptUsesVoiceAsInstruction() {
         #expect(BreezeTTSModel.promptText(text: "Hello", instruction: nil) == "[S0]Hello")
         #expect(

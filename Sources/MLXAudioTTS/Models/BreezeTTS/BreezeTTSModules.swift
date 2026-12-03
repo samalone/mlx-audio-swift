@@ -132,6 +132,48 @@ final class BreezeDepthAttention: Module {
         )
         return output(attended.transposed(0, 2, 1, 3).reshaped([batch, length, -1]))
     }
+
+    /// One position at `previous`'s length, as `callAsFunction` computes it
+    /// with a cache holding `previous`, returning the extended keys and values
+    /// in place of updating a cache. `fusedProjection`, if given, computes the
+    /// query, key and value projections side by side.
+    func step(
+        _ x: MLXArray,
+        previous: (keys: MLXArray, values: MLXArray)?,
+        fusedProjection: QuantizedLinear?
+    ) -> (output: MLXArray, keys: MLXArray, values: MLXArray) {
+        let offset = previous?.keys.dim(2) ?? 0
+        let q, k, v: MLXArray
+        if let fusedProjection {
+            let projected = fusedProjection(x)
+            let queryWidth = config.numAttentionHeads * config.headDim
+            let keyWidth = config.numKeyValueHeads * config.headDim
+            q = projected[.ellipsis, ..<queryWidth]
+            k = projected[.ellipsis, queryWidth ..< (queryWidth + keyWidth)]
+            v = projected[.ellipsis, (queryWidth + keyWidth)...]
+        } else {
+            (q, k, v) = (query(x), key(x), value(x))
+        }
+        let queries = rope(
+            q.reshaped([1, 1, config.numAttentionHeads, config.headDim]).transposed(0, 2, 1, 3),
+            offset: offset
+        )
+        var keys = rope(
+            k.reshaped([1, 1, config.numKeyValueHeads, config.headDim]).transposed(0, 2, 1, 3),
+            offset: offset
+        )
+        var values = v
+            .reshaped([1, 1, config.numKeyValueHeads, config.headDim])
+            .transposed(0, 2, 1, 3)
+        if let previous {
+            keys = concatenated([previous.keys, keys], axis: 2)
+            values = concatenated([previous.values, values], axis: 2)
+        }
+        let attended = MLXFast.scaledDotProductAttention(
+            queries: queries, keys: keys, values: values, scale: scale, mask: .none
+        )
+        return (output(attended.transposed(0, 2, 1, 3).reshaped([1, 1, -1])), keys, values)
+    }
 }
 
 final class BreezeDepthMLP: Module {
@@ -166,6 +208,17 @@ final class BreezeDepthLayer: Module {
     func callAsFunction(_ x: MLXArray, cache: KVCache? = nil) -> MLXArray {
         let attended = x + attention(inputNorm(x), cache: cache)
         return attended + mlp(postAttentionNorm(attended))
+    }
+
+    func step(
+        _ x: MLXArray,
+        previous: (keys: MLXArray, values: MLXArray)?,
+        fusedProjection: QuantizedLinear?
+    ) -> (output: MLXArray, keys: MLXArray, values: MLXArray) {
+        let (attention, keys, values) = attention.step(
+            inputNorm(x), previous: previous, fusedProjection: fusedProjection)
+        let attended = x + attention
+        return (attended + mlp(postAttentionNorm(attended)), keys, values)
     }
 }
 
@@ -226,6 +279,29 @@ final class BreezeDepthModel: Module {
         }
         return norm(hidden)
     }
+
+    /// `step` without a cache object: `previous` holds each layer's keys and
+    /// values so far (empty for the first position), and the result holds
+    /// them extended by this position. `fusedProjections` holds each layer's
+    /// fused query, key and value projection, or `nil` to use the separate ones.
+    func step(
+        _ embeddings: MLXArray,
+        previous: [(keys: MLXArray, values: MLXArray)],
+        fusedProjections: [QuantizedLinear?]
+    ) -> (hidden: MLXArray, layers: [(keys: MLXArray, values: MLXArray)]) {
+        var hidden = inputProjector(embeddings)
+        var layerStates = [(keys: MLXArray, values: MLXArray)]()
+        for (index, layer) in layers.enumerated() {
+            let (output, keys, values) = layer.step(
+                hidden,
+                previous: previous.isEmpty ? nil : previous[index],
+                fusedProjection: fusedProjections[index]
+            )
+            hidden = output
+            layerStates.append((keys, values))
+        }
+        return (norm(hidden), layerStates)
+    }
 }
 
 final class BreezeCodebooksHead: Module {
@@ -272,5 +348,102 @@ final class BreezeDepthDecoder: Module {
         let ids = tokenID.asType(.int32).reshaped([1, 1]) + Int32(headIndex * model.config.vocabSize)
         let hidden = model.step(model.embedTokens(ids), cache: cache)[0..., -1, 0...]
         return matmul(hidden, codebooksHead.weight[headIndex])
+    }
+
+    /// Each layer's keys and values for one frame of depth decoding, flat:
+    /// `[keys0, values0, keys1, values1, ...]`.
+    typealias FrameState = [MLXArray]
+
+    /// Made on first use, after the weights are loaded; see
+    /// ``BreezeCompiledDepthSteps``.
+    private lazy var compiled = BreezeCompiledDepthSteps(decoder: self)
+
+    /// `startFrame`, compiled, returning the frame's state in place of filling
+    /// a cache. Gives the same keys and values bit for bit.
+    func startFrame(backboneHiddenState: MLXArray) -> FrameState {
+        compiled.start([backboneHiddenState])
+    }
+
+    /// `stepLogits`, compiled, extending `state` in place of a cache. Gives
+    /// the same logits bit for bit. The head is the state's length minus one.
+    func stepLogits(state: inout FrameState, tokenID: MLXArray) -> MLXArray {
+        precondition(state[0].dim(2) <= codebooksHead.weight.dim(0), "Invalid depth head")
+        let output = compiled.step([tokenID.asType(.int32)] + state)
+        state = Array(output.dropFirst())
+        return output[0]
+    }
+}
+
+/// The depth decoder's per-position step as compiled MLX graphs
+/// (lark-vm9.12).
+///
+/// A frame runs fifteen small steps through twelve layers, a few thousand
+/// kernels whose time is mostly the quantized matmuls reading weights.
+/// Compiling the step lets MLX replay the graph without rebuilding it and
+/// fuse its elementwise operations, and fusing each layer's query, key and
+/// value projections into one quantized matmul saves two kernels per layer:
+/// together about 7% of the depth decoder's time on an M1 Max. Both keep every result bit-identical: a fused kernel rounds each
+/// operation to its own type, as separate kernels do, and a quantized matmul
+/// computes each output row on its own, so concatenating weights by row
+/// changes nothing. The real-model tests' recorded codes check this.
+///
+/// The step takes and returns each layer's keys and values rather than
+/// updating a cache. MLX traces it once for each cached length, so the
+/// position and head, which follow from that length, are constants of each
+/// trace. Each thread keeps its own traces.
+///
+/// The graphs hold the decoder's weights as they are when this is made, and
+/// the fused projections hold a copy of the query, key and value weights
+/// (19 MB for the 8-bit checkpoint, 6% of the depth decoder). This is not a
+/// `Module`, so neither is part of the decoder's parameters.
+final class BreezeCompiledDepthSteps {
+    /// `[backboneHiddenState]` to `[keys0, values0, keys1, ...]` at position zero.
+    let start: ([MLXArray]) -> [MLXArray]
+    /// `[token, keys0, values0, ...]` to `[logits, keys0, values0, ...]`, one position longer.
+    let step: ([MLXArray]) -> [MLXArray]
+
+    init(decoder: BreezeDepthDecoder) {
+        let model = decoder.model
+        let headWeights = decoder.codebooksHead.weight
+        let fused = model.layers.map {
+            Self.fuse([$0.attention.query, $0.attention.key, $0.attention.value])
+        }
+        eval(fused.compactMap { $0 }.flatMap { [$0.weight, $0.scales] })
+        start = compile(inputs: [], outputs: [], shapeless: false) { inputs in
+            var state = inputs[0]
+            if let projector = model.backboneProjector {
+                state = projector(state)
+            }
+            return model.step(state.expandedDimensions(axis: 1), previous: [], fusedProjections: fused)
+                .layers.flatMap { [$0.keys, $0.values] }
+        }
+        step = compile(inputs: [], outputs: [], shapeless: false) { inputs in
+            let previous = stride(from: 1, to: inputs.count, by: 2).map { (keys: inputs[$0], values: inputs[$0 + 1]) }
+            let headIndex = previous[0].keys.dim(2) - 1
+            let ids = inputs[0].reshaped([1, 1]) + Int32(headIndex * model.config.vocabSize)
+            let (hidden, layers) = model.step(model.embedTokens(ids), previous: previous, fusedProjections: fused)
+            let logits = matmul(hidden[0..., -1, 0...], headWeights[headIndex])
+            return [logits] + layers.flatMap { [$0.keys, $0.values] }
+        }
+    }
+
+    /// One quantized layer computing `linears` side by side, or `nil` unless
+    /// all are quantized alike without biases.
+    static func fuse(_ linears: [Linear]) -> QuantizedLinear? {
+        let quantized = linears.compactMap { $0 as? QuantizedLinear }
+        guard quantized.count == linears.count, let first = quantized.first,
+              quantized.allSatisfy({
+                  $0.bias == nil && $0.biases == nil && $0.globalScale == nil
+                      && $0.groupSize == first.groupSize && $0.bits == first.bits && $0.mode == first.mode
+              })
+        else { return nil }
+        return QuantizedLinear(
+            weight: concatenated(quantized.map(\.weight), axis: 0),
+            scales: concatenated(quantized.map(\.scales), axis: 0),
+            biases: nil,
+            groupSize: first.groupSize,
+            bits: first.bits,
+            mode: first.mode
+        )
     }
 }

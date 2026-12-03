@@ -641,10 +641,11 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         return result[0..., ..<width]
     }
 
-    /// Completes one frame with fresh depth caches and a single host readback.
+    /// Completes one frame with a single host readback.
     ///
-    /// Each step feeds only the newest token through the depth decoder, and
-    /// sampled tokens stay on the GPU until the frame is done.
+    /// Each step feeds only the newest token through the compiled depth
+    /// decoder (``BreezeCompiledDepthSteps``), and sampled tokens stay on the
+    /// GPU until the frame is done.
     func depthTokens(
         first: Int,
         conditionalHidden: MLXArray,
@@ -652,28 +653,15 @@ public final class BreezeTTSModel: Module, SpeechGenerationModel, @unchecked Sen
         cfgScale: Float,
         sampler: TopPSampler?
     ) -> [Int32] {
-        let conditionalCache = depthDecoder.model.makeCache()
-        depthDecoder.startFrame(backboneHiddenState: conditionalHidden, cache: conditionalCache)
-        let unconditionalCache = unconditionalHidden.map { hidden in
-            let cache = depthDecoder.model.makeCache()
-            depthDecoder.startFrame(backboneHiddenState: hidden, cache: cache)
-            return cache
-        }
+        var conditional = depthDecoder.startFrame(backboneHiddenState: conditionalHidden)
+        var unconditional = unconditionalHidden.map { depthDecoder.startFrame(backboneHiddenState: $0) }
 
         var token = MLXArray([Int32(first)])
         var sampled = [MLXArray]()
-        for headIndex in 0..<(config.numCodebooks - 1) {
-            var logits = depthDecoder.stepLogits(
-                cache: conditionalCache,
-                headIndex: headIndex,
-                tokenID: token
-            )
-            if let unconditionalCache {
-                let unconditioned = depthDecoder.stepLogits(
-                    cache: unconditionalCache,
-                    headIndex: headIndex,
-                    tokenID: token
-                )
+        for _ in 0..<(config.numCodebooks - 1) {
+            var logits = depthDecoder.stepLogits(state: &conditional, tokenID: token)
+            if unconditional != nil {
+                let unconditioned = depthDecoder.stepLogits(state: &unconditional!, tokenID: token)
                 logits = unconditioned + cfgScale * (logits - unconditioned)
             }
             logits = maskReservedTokens(logits, allowsEOS: false)
