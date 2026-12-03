@@ -2586,6 +2586,7 @@ struct BreezeTTSTests {
                 decoder.model.layers[0].attention.value,
             ]) != nil)
         }
+        eval(decoder.parameters())  // as production does before the first step
         let hidden = MLXRandom.normal([1, 64], key: MLXRandom.key(2)).asType(.bfloat16)
         let tokens: [Int32] = [5, 2, 7, 11]
 

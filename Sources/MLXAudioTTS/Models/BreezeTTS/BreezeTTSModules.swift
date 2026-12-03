@@ -361,7 +361,9 @@ final class BreezeDepthDecoder: Module {
     /// `startFrame`, compiled, returning the frame's state in place of filling
     /// a cache. Gives the same keys and values bit for bit.
     func startFrame(backboneHiddenState: MLXArray) -> FrameState {
-        compiled.start([backboneHiddenState])
+        // The compiled step is traced for batch 1 (it reshapes to [1, 1, …]).
+        precondition(backboneHiddenState.dim(0) == 1, "compiled depth steps take batch 1")
+        return compiled.start([backboneHiddenState])
     }
 
     /// `stepLogits`, compiled, extending `state` in place of a cache. Gives
