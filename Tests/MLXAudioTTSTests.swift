@@ -3245,12 +3245,15 @@ struct BreezeStreamingDecodeTests {
 /// Through xcodebuild, set `TEST_RUNNER_BREEZE_MODEL_DIR`.
 private let breezeModelDirectory = ProcessInfo.processInfo.environment["BREEZE_MODEL_DIR"]
 
-/// Loaded once and shared by the real-model tests.
+/// Loaded once and shared by the real-model tests, on the thread they run on.
 private let breezeRealModel = Task<BreezeTTSModel, Error> {
-    try await BreezeTTSModel.fromModelDirectory(URL(fileURLWithPath: breezeModelDirectory ?? ""))
+    try await onMLXTestThread {
+        try await BreezeTTSModel.fromModelDirectory(URL(fileURLWithPath: breezeModelDirectory ?? ""))
+    }
 }
 
-@Suite("BreezeTTS real model", .serialized, .enabled(if: breezeModelDirectory != nil))
+/// Its recorded codes are exact, so it runs on its own thread (``MLXThreadTrait``).
+@Suite("BreezeTTS real model", .serialized, .mlxThread, .enabled(if: breezeModelDirectory != nil))
 struct BreezeTTSRealModelTests {
     static let referenceText = "Tell me, do you always surrender this easily, or is it just because you want to?"
     static let text = "The harbor was quiet this morning. A light wind came off the water, and the boats rocked gently at their moorings."
